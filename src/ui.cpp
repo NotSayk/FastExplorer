@@ -17,6 +17,7 @@
 #include "hashes.h"
 #include "icons.h"
 #include "index.h"
+#include "theme.h"
 #include "thumbs.h"
 #include "jobs.h"
 #include "listing.h"
@@ -6570,9 +6571,9 @@ void AskIndex() {
 
 void ApplyFont() {
     if (g_font) DeleteObject(g_font);
-    NONCLIENTMETRICSW ncm{sizeof ncm};
-    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, g_dpi);
-    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    LOGFONTW lf{};
+    GetObjectW(Theme_Font(ThemeFont::Ui, g_dpi), sizeof lf, &lf);
+    g_font = CreateFontIndirectW(&lf);  // copie : g_font est détruite à chaque changement de ppp
     if (HDC dc = GetDC(g_hwnd)) {
         HGDIOBJ old = SelectObject(dc, g_font);
         TEXTMETRICW tm{};
@@ -6759,7 +6760,7 @@ void CreateChildren(HWND hwnd) {
         ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP |
                                                   (ExplorerFlag(L"ShowInfoTip", 1) ? LVS_EX_INFOTIP : 0));
         ListView_SetCallbackMask(lv, LVIS_OVERLAYMASK | LVIS_CUT | LVIS_DROPHILITED);  // fournis par LVN_GETDISPINFO
-        SetWindowTheme(lv, L"Explorer", nullptr);
+        Theme_ApplyListView(lv, Theme().view);
         g_lists[k] = lv;
         g_paneHdr[k] = CreateWindowExW(0, WC_STATICW, L"", WS_CHILD | SS_NOTIFY | SS_PATHELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX,
                                        0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)(ID_HDR0 + k), g_inst, nullptr);
@@ -6797,6 +6798,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE:
             g_hwnd = hwnd;
             g_dpi = GetDpiForWindow(hwnd);
+            Theme_ApplyWindow(hwnd);
             g_prefs = ReadViewPrefs();
             CreateChildren(hwnd);
             NavPane_SetViewPrefs(g_prefs);
@@ -7504,6 +7506,7 @@ bool Ui_Create(HINSTANCE inst, int show, const std::wstring& start, const RECT* 
     }
     Navigate(first, Nav::Normal);  // la lecture démarre pendant qu'on construit la fenêtre
     WarmUpShell();
+    Theme_InitProcess();
     INITCOMMONCONTROLSEX icc{sizeof icc, ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_TAB_CLASSES};
     InitCommonControlsEx(&icc);
 
@@ -7512,7 +7515,7 @@ bool Ui_Create(HINSTANCE inst, int show, const std::wstring& start, const RECT* 
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hbrBackground = Theme_Brush(Theme().window);
     wc.lpszClassName = L"FastExplorerWnd";
     if (!RegisterClassExW(&wc)) return false;
 

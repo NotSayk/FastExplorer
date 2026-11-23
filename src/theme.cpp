@@ -1,0 +1,313 @@
+// Thème « Mystical Blue » : voir theme.h.
+
+#include "theme.h"
+
+#include <algorithm>
+#include <dwmapi.h>
+#include <objidl.h>  // IStream, requis par gdiplus.h avec WIN32_LEAN_AND_MEAN
+#include <uxtheme.h>
+#include <unordered_map>
+#include <vector>
+
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+#include <gdiplus.h>
+
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdiplus.lib")
+
+namespace {
+
+constexpr COLORREF Hex(unsigned v) { return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF); }
+constexpr COLORREF kWhite = RGB(255, 255, 255);
+
+ThemeColors Build() {
+    ThemeColors t{};
+    t.titlebar = Hex(0x1E1F25);
+    t.window = Hex(0x25272F);
+    t.toolbar = Hex(0x22242B);
+    t.nav = Hex(0x202128);
+    t.view = Hex(0x1C1C23);
+    t.pane = Hex(0x1E1F26);
+    t.field = Hex(0x16171D);
+    t.code = Hex(0x121318);
+    t.popup = Hex(0x262B34);
+    t.tooltip = Hex(0x252630);
+    t.statusbar = Hex(0x1E1F25);
+
+    t.accent = Hex(0x3E6FD9);
+    t.accentHi = Hex(0x6A97FF);
+    t.accentText = Hex(0x9AB8FF);
+    t.selection = Hex(0x474F71);
+
+    t.hover = Theme_Blend(kWhite, t.view, 10);
+    t.hoverStrong = Theme_Blend(kWhite, t.window, 16);
+    t.selFill = Theme_Blend(Hex(0x6084D2), t.view, 66);
+    t.selEdge = Theme_Blend(t.accentHi, t.view, 115);
+    t.selFillInactive = Theme_Blend(Hex(0x6084D2), t.view, 36);
+    t.navSel = Theme_Blend(Hex(0x6084D2), t.nav, 46);
+
+    t.border = Theme_Blend(kWhite, t.window, 20);
+    t.borderStrong = Theme_Blend(kWhite, t.window, 36);
+    t.outline = Hex(0x000000);
+
+    t.textHi = Hex(0xFCFCFC);
+    t.text = Hex(0xDCDCDC);
+    t.textMid = Hex(0xA1A4B3);
+    t.textDim = Hex(0x888A9A);
+    t.textFaint = Hex(0x6F718B);
+    t.textDisabled = Hex(0x4B4E5C);
+
+    t.danger = Hex(0xDA4453);
+    t.ok = Hex(0x27AE60);
+    t.warn = Hex(0xE6A15A);
+    t.visited = Hex(0x9AA0D0);
+
+    t.synComment = Hex(0x6F718B);
+    t.synKeyword = Hex(0x6A97FF);
+    t.synString = Hex(0x8FCB9F);
+    t.synPreproc = Hex(0xC792EA);
+    t.synType = Hex(0x9AA0D0);
+    t.synNumber = Hex(0xE6A15A);
+
+    t.capMin = Hex(0x3A3F4E);
+    t.capMax = Hex(0x4A5370);
+    t.capClose = Hex(0x3E6FD9);
+    t.capCloseHover = Hex(0xDA4453);
+    return t;
+}
+
+// ── Polices ──
+
+const wchar_t* g_face = nullptr;
+
+int CALLBACK FaceExists(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM found) {
+    *(bool*)found = true;
+    return 0;
+}
+
+bool HasFace(const wchar_t* face) {
+    LOGFONTW lf{};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
+    bool found = false;
+    HDC dc = GetDC(nullptr);
+    EnumFontFamiliesExW(dc, &lf, FaceExists, (LPARAM)&found, 0);
+    ReleaseDC(nullptr, dc);
+    return found;
+}
+
+struct FontSpec {
+    float px;
+    int weight;
+};
+
+FontSpec SpecOf(ThemeFont f) {
+    switch (f) {
+        case ThemeFont::Ui: return {12.f, FW_NORMAL};
+        case ThemeFont::UiBold: return {12.f, FW_SEMIBOLD};
+        case ThemeFont::Small: return {11.f, FW_NORMAL};
+        case ThemeFont::Caps: return {10.5f, FW_NORMAL};
+        case ThemeFont::Title: return {14.f, FW_MEDIUM};
+        case ThemeFont::Large: return {15.f, FW_NORMAL};
+        case ThemeFont::Code: return {11.f, FW_NORMAL};
+    }
+    return {12.f, FW_NORMAL};
+}
+
+std::unordered_map<uint64_t, HFONT> g_fonts;
+std::unordered_map<COLORREF, HBRUSH> g_brushes;
+std::unordered_map<uint64_t, HPEN> g_pens;
+
+// ── GDI+ ──
+
+ULONG_PTR g_gdipToken = 0;
+
+void EnsureGdiplus() {
+    if (g_gdipToken) return;
+    Gdiplus::GdiplusStartupInput in;
+    Gdiplus::GdiplusStartup(&g_gdipToken, &in, nullptr);
+}
+
+Gdiplus::Color ToColor(COLORREF c, BYTE a = 255) { return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c)); }
+
+void RoundPath(Gdiplus::GraphicsPath& p, float x, float y, float w, float h, float r) {
+    r = std::min(r, std::min(w, h) / 2.f);
+    if (r <= 0.5f) {
+        p.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    const float d = r * 2.f;
+    p.AddArc(x, y, d, d, 180, 90);
+    p.AddArc(x + w - d, y, d, d, 270, 90);
+    p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    p.AddArc(x, y + h - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+
+// ── Mode sombre (uxtheme, exports par ordinal, Windows 10 1903+) ──
+
+enum class PreferredAppMode { Default, AllowDark, ForceDark, ForceLight, Max };
+using FnSetPreferredAppMode = PreferredAppMode(WINAPI*)(PreferredAppMode);
+using FnAllowDarkModeForWindow = bool(WINAPI*)(HWND, bool);
+using FnFlushMenuThemes = void(WINAPI*)();
+using FnRefreshPolicy = void(WINAPI*)();
+
+FnAllowDarkModeForWindow g_allowDarkForWindow = nullptr;
+
+}  // namespace
+
+COLORREF Theme_Blend(COLORREF fg, COLORREF bg, int a) {
+    auto mix = [a](int f, int b) { return (f * a + b * (255 - a) + 127) / 255; };
+    return RGB(mix(GetRValue(fg), GetRValue(bg)), mix(GetGValue(fg), GetGValue(bg)), mix(GetBValue(fg), GetBValue(bg)));
+}
+
+const ThemeColors& Theme() {
+    static const ThemeColors t = Build();
+    return t;
+}
+
+const wchar_t* Theme_FontFace() {
+    if (!g_face) {
+        for (const wchar_t* f : {L"JetBrains Mono", L"JetBrainsMono Nerd Font Mono", L"Cascadia Mono", L"Consolas"})
+            if (HasFace(f)) {
+                g_face = f;
+                break;
+            }
+        if (!g_face) g_face = L"Consolas";
+    }
+    return g_face;
+}
+
+HFONT Theme_Font(ThemeFont f, UINT dpi) {
+    const uint64_t key = ((uint64_t)dpi << 8) | (uint64_t)f;
+    if (auto it = g_fonts.find(key); it != g_fonts.end()) return it->second;
+    const FontSpec s = SpecOf(f);
+    LOGFONTW lf{};
+    lf.lfHeight = -(LONG)(s.px * (float)dpi / 96.f + 0.5f);
+    lf.lfWeight = s.weight;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    wcsncpy_s(lf.lfFaceName, Theme_FontFace(), _TRUNCATE);
+    HFONT h = CreateFontIndirectW(&lf);
+    g_fonts[key] = h;
+    return h;
+}
+
+HBRUSH Theme_Brush(COLORREF c) {
+    if (auto it = g_brushes.find(c); it != g_brushes.end()) return it->second;
+    return g_brushes[c] = CreateSolidBrush(c);
+}
+
+HPEN Theme_Pen(COLORREF c, int width) {
+    const uint64_t key = ((uint64_t)width << 32) | c;
+    if (auto it = g_pens.find(key); it != g_pens.end()) return it->second;
+    return g_pens[key] = CreatePen(PS_SOLID, width, c);
+}
+
+bool Theme_HighContrast() {
+    HIGHCONTRASTW hc{sizeof hc};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+}
+
+void Theme_InitProcess() {
+    if (Theme_HighContrast()) return;
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    auto setMode = (FnSetPreferredAppMode)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    auto flush = (FnFlushMenuThemes)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    auto refresh = (FnRefreshPolicy)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(104));
+    g_allowDarkForWindow = (FnAllowDarkModeForWindow)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+    if (setMode) setMode(PreferredAppMode::ForceDark);
+    if (refresh) refresh();
+    if (flush) flush();
+}
+
+void Theme_ApplyWindow(HWND hwnd, bool acrylic) {
+    if (g_allowDarkForWindow) g_allowDarkForWindow(hwnd, true);
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof dark);
+    const int corner = 2;  // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof corner);
+    const COLORREF border = Theme().outline;
+    DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof border);
+    const COLORREF caption = Theme().titlebar;
+    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &caption, sizeof caption);
+    if (acrylic) {
+        const int backdrop = 3;  // DWMSBT_TRANSIENTWINDOW (Acrylic)
+        DwmSetWindowAttribute(hwnd, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdrop, sizeof backdrop);
+    }
+}
+
+void Theme_ApplyControl(HWND ctl, ThemeCtl kind) {
+    if (!ctl) return;
+    if (g_allowDarkForWindow) g_allowDarkForWindow(ctl, true);
+    switch (kind) {
+        case ThemeCtl::Explorer: SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr); break;
+        case ThemeCtl::Edit: SetWindowTheme(ctl, L"DarkMode_CFD", nullptr); break;
+        case ThemeCtl::ComboBox: SetWindowTheme(ctl, L"DarkMode_CFD", nullptr); break;
+        case ThemeCtl::Button: SetWindowTheme(ctl, L"DarkMode_Explorer", nullptr); break;
+    }
+}
+
+void Theme_ApplyListView(HWND lv, COLORREF bk) {
+    if (!lv) return;
+    Theme_ApplyControl(lv);
+    if (HWND hdr = (HWND)SendMessageW(lv, 0x101F /*LVM_GETHEADER*/, 0, 0)) Theme_ApplyControl(hdr, ThemeCtl::Explorer);
+    SendMessageW(lv, 0x1001 /*LVM_SETBKCOLOR*/, 0, (LPARAM)bk);
+    SendMessageW(lv, 0x1026 /*LVM_SETTEXTBKCOLOR*/, 0, (LPARAM)bk);
+    SendMessageW(lv, 0x1024 /*LVM_SETTEXTCOLOR*/, 0, (LPARAM)Theme().text);
+}
+
+void Theme_ApplyTreeView(HWND tv, COLORREF bk) {
+    if (!tv) return;
+    Theme_ApplyControl(tv);
+    SendMessageW(tv, 0x111D /*TVM_SETBKCOLOR*/, 0, (LPARAM)bk);
+    SendMessageW(tv, 0x111E /*TVM_SETTEXTCOLOR*/, 0, (LPARAM)Theme().text);
+    SendMessageW(tv, 0x1128 /*TVM_SETLINECOLOR*/, 0, (LPARAM)Theme().border);
+}
+
+void Theme_FillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
+    EnsureGdiplus();
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    Gdiplus::GraphicsPath p;
+    const bool edge = border != CLR_INVALID;
+    const float inset = edge ? 0.5f : 0.f;
+    RoundPath(p, (float)r.left + inset, (float)r.top + inset, (float)(r.right - r.left) - 2 * inset,
+              (float)(r.bottom - r.top) - 2 * inset, (float)radius);
+    Gdiplus::SolidBrush b(ToColor(fill));
+    g.FillPath(&b, &p);
+    if (edge) {
+        Gdiplus::Pen pen(ToColor(border), 1.f);
+        g.DrawPath(&pen, &p);
+    }
+}
+
+void Theme_FrameRound(HDC dc, const RECT& r, int radius, COLORREF border, int width) {
+    EnsureGdiplus();
+    Gdiplus::Graphics g(dc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    Gdiplus::GraphicsPath p;
+    const float in = (float)width / 2.f;
+    RoundPath(p, (float)r.left + in, (float)r.top + in, (float)(r.right - r.left) - 2 * in,
+              (float)(r.bottom - r.top) - 2 * in, (float)radius);
+    Gdiplus::Pen pen(ToColor(border), (float)width);
+    g.DrawPath(&pen, &p);
+}
+
+void Theme_Fill(HDC dc, const RECT& r, COLORREF c) { FillRect(dc, &r, Theme_Brush(c)); }
+
+void Theme_Text(HDC dc, const wchar_t* s, int len, RECT r, COLORREF c, HFONT f, UINT flags) {
+    HGDIOBJ old = SelectObject(dc, f);
+    const int mode = SetBkMode(dc, TRANSPARENT);
+    const COLORREF oc = SetTextColor(dc, c);
+    DrawTextW(dc, s, len, &r, flags | DT_NOPREFIX);
+    SetTextColor(dc, oc);
+    SetBkMode(dc, mode);
+    SelectObject(dc, old);
+}

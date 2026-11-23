@@ -1,4 +1,6 @@
 #include "navpane.h"
+
+#include "theme.h"
 #include "places.h"
 
 #include "net.h"
@@ -485,7 +487,7 @@ HWND NavPane_Create(HWND parent, UINT id, UINT msg, NavHost host) {
                                  TVS_FULLROWSELECT | TVS_TRACKSELECT | TVS_NOHSCROLL,
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
     if (!g_tree) return nullptr;
-    SetWindowTheme(g_tree, L"Explorer", nullptr);
+    Theme_ApplyTreeView(g_tree, Theme().nav);
     const DWORD ex = TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS | TVS_EX_AUTOHSCROLL;
     TreeView_SetExtendedStyle(g_tree, ex, ex);
 
