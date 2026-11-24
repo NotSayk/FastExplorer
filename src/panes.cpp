@@ -1,12 +1,15 @@
 #include "panes.h"
 
+#include "glyphs.h"
 #include "syntax.h"
+#include "theme.h"
 
 #include <propsys.h>
 #include <richedit.h>
 #include <commctrl.h>
 #include <propkey.h>
 #include <propvarutil.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
@@ -54,6 +57,9 @@ struct Result {
     HBITMAP image = nullptr;
     std::wstring title, subtitle, message, text;
     std::string rtf;  // code coloré (K_TEXT) : affiché par le RichEdit
+    // En-tête de l'aperçu (un seul élément) : title, puis info « type · taille · lignes ».
+    std::wstring info;
+    Glyph glyph = Glyph::File;
     std::vector<Row> rows;
     ~Result() {
         if (image) DeleteObject(image);
@@ -77,7 +83,7 @@ HANDLE g_worker = nullptr;
 
 HWND g_pane, g_props, g_text, g_code, g_host, g_editor;  // g_code : RichEdit du code coloré
 PaneMode g_mode = PaneMode::None;
-HFONT g_font = nullptr, g_bold = nullptr, g_mono = nullptr;
+HFONT g_font = nullptr, g_bold = nullptr, g_mono = nullptr;  // polices du thème (en cache, jamais détruites)
 std::function<void(const std::wstring&)> g_status;
 
 // Ce qui est affiché.
@@ -91,6 +97,9 @@ constexpr uint32_t kNotLocal = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRI
 
 int Dpi() { return g_pane ? (int)GetDpiForWindow(g_pane) : 96; }
 int S(int v) { return MulDiv(v, Dpi(), 96); }
+
+constexpr int kHeaderH = 64;   // en-tête de l'aperçu (px à 96 ppp)
+constexpr int kHostInset = 8;  // marge entre le cadre de l'hôte et le gestionnaire d'aperçu
 
 // ───────────────────────────── Thread de travail ─────────────────────────────
 
@@ -223,6 +232,30 @@ std::wstring ErrorText(HRESULT hr) {
     return t;
 }
 
+// En-tête de l'aperçu : nom, « type · taille », glyphe (thread de travail).
+void HeaderOf(const PaneItem& it, Result& out, Glyph g) {
+    out.title = PathFindFileNameW(it.path.c_str());
+    out.glyph = g;
+    SHFILEINFOW fi{};
+    if (SHGetFileInfoW(it.path.c_str(), it.attr, &fi, sizeof fi, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES))
+        out.info = fi.szTypeName;
+    if (!(it.attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        wchar_t b[64] = L"";
+        StrFormatByteSizeW((LONGLONG)it.size, b, 64);
+        out.info += (out.info.empty() ? L"" : L" · ") + std::wstring(b);
+    }
+}
+
+Glyph GlyphOf(const PaneItem& it, const wchar_t* ext) {
+    if (it.attr & FILE_ATTRIBUTE_DIRECTORY) return Glyph::Folder;
+    for (const wchar_t* h : {L".h", L".hh", L".hpp", L".hxx"})
+        if (!_wcsicmp(ext, h)) return Glyph::FileHeader;
+    if (Syntax_Known(ext)) return Glyph::FileCode;
+    if (IsTextExt(ext)) return Glyph::FileText;
+    if (IsImage(it.path)) return Glyph::Image;
+    return Glyph::File;
+}
+
 void Preview(const Request& r, Result& out) {
     Unload();
     if (r.items.empty()) {
@@ -238,6 +271,7 @@ void Preview(const Request& r, Result& out) {
         out.message = msg;
     };
     if (r.items.size() > 1) return imageWith(std::to_wstring(r.items.size()) + L" éléments sélectionnés");
+    HeaderOf(it, out, GlyphOf(it, PathFindExtensionW(it.path.c_str())));
     if (it.attr & FILE_ATTRIBUTE_DIRECTORY) return imageWith(L"");
     if (!local) return imageWith(L"Fichier disponible en ligne uniquement : pas d'aperçu (il faudrait le télécharger).");
     const wchar_t* ext = PathFindExtensionW(it.path.c_str());
@@ -250,6 +284,8 @@ void Preview(const Request& r, Result& out) {
         out.kind = K_TEXT;
         out.text = Pane_ReadText(it.path, 512 * 1024, truncated);
         if (truncated) out.text += L"\r\n…";
+        const size_t lines = (size_t)std::count(out.text.begin(), out.text.end(), L'\n') + 1;
+        out.info += L" · " + std::to_wstring(lines) + (lines > 1 ? L" lignes" : L" ligne") + (truncated ? L" (début)" : L"");
         if (g_code && Syntax_Known(ext) && out.text.size() <= 400000)  // code : coloré
             out.rtf = Syntax_Rtf(out.text, Syntax_Spans(out.text, ext));
         return;
@@ -474,11 +510,14 @@ void Post(UINT msg, WPARAM wp, LPARAM lp) {
 // ───────────────────────────── Volet (thread de l'interface) ─────────────────────────────
 
 struct Areas {
-    RECT image{}, title{}, subtitle{}, body{}, message{};
+    RECT image{}, title{}, subtitle{}, body{}, message{}, header{};
 };
 
-// Disposition : détails = image, nom, type, puis propriétés ; aperçu = tout l'espace.
-Areas Layout() {
+// L'aperçu a un en-tête quand il montre un seul élément (le résultat affiché, ou la demande en cours).
+bool HasHeader(const Result* r) { return g_mode == PaneMode::Preview && (r ? !r->title.empty() : g_items.size() == 1); }
+
+// Disposition : détails = image, nom, type, puis propriétés ; aperçu = en-tête puis tout l'espace.
+Areas Layout(bool header) {
     Areas a;
     RECT rc;
     GetClientRect(g_pane, &rc);
@@ -498,16 +537,18 @@ Areas Layout() {
         a.subtitle = {m, a.title.bottom, rc.right - m, a.title.bottom + lh};
         a.body = {S(2), a.subtitle.bottom + S(8), rc.right - S(2), rc.bottom};
     } else {
-        a.body = {S(1), 0, rc.right, rc.bottom};
+        const int top = header ? S(kHeaderH) : 0;
+        a.header = {S(1), 0, rc.right, top};
+        a.body = {S(1), top + (header ? 1 : 0), rc.right, rc.bottom};  // sous le filet de l'en-tête
         a.message = {m, rc.bottom - m - lh * 3, rc.right - m, rc.bottom - m};
-        a.image = {m, m, rc.right - m, a.message.top - S(8)};
+        a.image = {m, top + m, rc.right - m, a.message.top - S(8)};
     }
     return a;
 }
 
 void Arrange() {
     if (!g_pane) return;
-    const Areas a = Layout();
+    const Areas a = Layout(HasHeader(g_shown.get()));
     const Kind k = g_shown ? g_shown->kind : K_NONE;
     auto place = [](HWND h, bool show, const RECT& r) {
         if (show) SetWindowPos(h, nullptr, r.left, r.top, std::max(0L, r.right - r.left), std::max(0L, r.bottom - r.top),
@@ -522,7 +563,9 @@ void Arrange() {
     if (k == K_HANDLER) {
         RECT hr;
         GetClientRect(g_host, &hr);
-        PostThreadMessageW(g_workerTid, W_RESIZE, MAKEWPARAM(0, 0), MAKELPARAM(hr.right, hr.bottom));
+        const int in = S(kHostInset);  // le gestionnaire est posé dans le cadre arrondi de l'hôte
+        PostThreadMessageW(g_workerTid, W_RESIZE, MAKEWPARAM(in, in),
+                           MAKELPARAM(std::max<int>(in, hr.right - in), std::max<int>(in, hr.bottom - in)));
     }
     if (k == K_DETAILS) {
         RECT lr;
@@ -605,27 +648,47 @@ void Request_() {
     r->folderTitle = g_folderTitle;
     r->folderText = g_folderText;
     r->host = g_host;
-    const Areas a = Layout();
-    r->rc = {0, 0, a.body.right - a.body.left, a.body.bottom - a.body.top};
+    const Areas a = Layout(HasHeader(nullptr));
+    const int in = S(kHostInset);
+    r->rc = {in, in, std::max<LONG>(in, a.body.right - a.body.left - in), std::max<LONG>(in, a.body.bottom - a.body.top - in)};
     r->imgPx = std::max(0, (int)std::min(a.image.right - a.image.left, a.image.bottom - a.image.top));
-    r->bk = GetSysColor(COLOR_WINDOW);
-    r->fg = GetSysColor(COLOR_WINDOWTEXT);
+    r->bk = Theme().pane;
+    r->fg = Theme().text;
     g_rowsPaths.clear();
     for (const auto& i : g_items) g_rowsPaths.push_back(i.path);
     if (g_shown && g_shown->kind == K_HANDLER) PostThreadMessageW(g_workerTid, W_UNLOAD, 0, 0);
     Post(g_mode == PaneMode::Preview ? W_PREVIEW : W_DETAILS, 0, (LPARAM)r);
 }
 
+// En-tête de l'aperçu : pastille avec glyphe, nom, « type · taille · lignes », filet.
+void PaintHeader(HDC dc, const Areas& a, const Result& r) {
+    const ThemeColors& t = Theme();
+    const UINT dpi = (UINT)Dpi();
+    const int m = S(12), pill = S(40);
+    const int y = a.header.top + (a.header.bottom - a.header.top - pill) / 2;
+    const RECT pr{a.header.left + m, y, a.header.left + m + pill, y + pill};
+    Theme_FillRound(dc, pr, S(8), Theme_Blend(t.accent, t.pane, 31), Theme_Blend(t.accent, t.pane, 64));
+    Glyph_Draw(dc, r.glyph, pr, t.accentText, S(20));
+    RECT name{pr.right + S(10), y + S(2), a.header.right - m, y + pill / 2 + S(1)};
+    Theme_Text(dc, r.title.c_str(), -1, name, t.textHi, Theme_Font(ThemeFont::UiBold, dpi),
+               DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT info{name.left, y + pill / 2 + S(3), name.right, y + pill};
+    Theme_Text(dc, r.info.c_str(), -1, info, t.textDim, Theme_Font(ThemeFont::Small, dpi),
+               DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+    Theme_Fill(dc, RECT{a.header.left, a.header.bottom, a.header.right, a.header.bottom + 1}, t.border);
+}
+
 void Paint(HDC dc) {
+    const ThemeColors& t = Theme();
     RECT rc;
     GetClientRect(g_pane, &rc);
-    FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
+    Theme_Fill(dc, rc, t.pane);
     // Filet à gauche : séparation d'avec la liste.
-    RECT edge{0, 0, 1, rc.bottom};
-    FillRect(dc, &edge, GetSysColorBrush(COLOR_3DLIGHT));
+    Theme_Fill(dc, RECT{0, 0, 1, rc.bottom}, t.border);
     if (!g_shown) return;
-    const Areas a = Layout();
     const Result& r = *g_shown;
+    const Areas a = Layout(HasHeader(&r));
+    if (HasHeader(&r)) PaintHeader(dc, a, r);
     if (r.image && (r.kind == K_IMAGE || r.kind == K_DETAILS)) {
         BITMAP bm{};
         GetObjectW(r.image, sizeof bm, &bm);
@@ -644,25 +707,19 @@ void Paint(HDC dc) {
             DeleteDC(mem);
         }
     }
-    SetBkMode(dc, TRANSPARENT);
     if (r.kind == K_DETAILS) {
-        HGDIOBJ old = SelectObject(dc, g_bold);
-        SetTextColor(dc, GetSysColor(COLOR_WINDOWTEXT));
-        RECT t = a.title;
-        DrawTextW(dc, r.title.c_str(), -1, &t, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX | DT_EDITCONTROL);
-        SelectObject(dc, g_font);
-        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-        RECT s = a.subtitle;
-        DrawTextW(dc, r.subtitle.c_str(), -1, &s, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        SelectObject(dc, old);
+        Theme_Text(dc, r.title.c_str(), -1, a.title, t.textHi, g_bold,
+                   DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL);
+        Theme_Text(dc, r.subtitle.c_str(), -1, a.subtitle, t.textDim, Theme_Font(ThemeFont::Small, (UINT)Dpi()),
+                   DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        // Filet entre l'en-tête et les propriétés.
+        const int y = a.body.top - S(4);
+        Theme_Fill(dc, RECT{S(10), y, rc.right - S(10), y + 1}, t.border);
     }
     if ((r.kind == K_IMAGE || r.kind == K_MESSAGE) && !r.message.empty()) {
-        HGDIOBJ old = SelectObject(dc, g_font);
-        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-        RECT m = r.kind == K_MESSAGE ? RECT{a.image.left, a.image.top, a.image.right, a.message.bottom} : a.message;
-        DrawTextW(dc, r.message.c_str(), -1, &m,
-                  DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | (r.kind == K_MESSAGE ? DT_VCENTER : 0));
-        SelectObject(dc, old);
+        const RECT m = r.kind == K_MESSAGE ? RECT{a.image.left, a.image.top, a.image.right, a.message.bottom} : a.message;
+        Theme_Text(dc, r.message.c_str(), -1, m, t.textDim, g_font,
+                   DT_CENTER | DT_WORDBREAK | (r.kind == K_MESSAGE ? DT_VCENTER : 0));
     }
 }
 
@@ -696,7 +753,8 @@ void BeginEdit(int row) {
     const std::wstring v = r.value == L"(plusieurs valeurs)" ? L"" : r.value;
     g_editor = CreateWindowExW(0, WC_EDITW, v.c_str(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, rc.left, rc.top,
                                rc.right - rc.left, rc.bottom - rc.top, g_props, nullptr, nullptr, nullptr);
-    SendMessageW(g_editor, WM_SETFONT, (WPARAM)g_font, FALSE);
+    SendMessageW(g_editor, WM_SETFONT, (WPARAM)Theme_Font(ThemeFont::Small, (UINT)Dpi()), FALSE);
+    Theme_ApplyControl(g_editor, ThemeCtl::Edit);
     g_editProc = (WNDPROC)SetWindowLongPtrW(g_editor, GWLP_WNDPROC, (LONG_PTR)EditProc);
     g_editRow = row;
     SendMessageW(g_editor, EM_SETSEL, 0, -1);
@@ -727,37 +785,45 @@ void EndEdit(bool commit) {
     if (GetFocus() == nullptr) SetFocus(g_props);
 }
 
+// Liste des propriétés : l'éditeur en place est son enfant, ses couleurs passent par elle.
+LRESULT CALLBACK PropsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_CTLCOLOREDIT && (HWND)lp == g_editor) {
+        SetBkColor((HDC)wp, Theme().field);
+        SetTextColor((HDC)wp, Theme().text);
+        return (LRESULT)Theme_Brush(Theme().field);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+// Hôte du gestionnaire d'aperçu : fond du volet et cadre arrondi (certains gestionnaires restent clairs).
 LRESULT CALLBACK HostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_ERASEBKGND) {
         RECT rc;
         GetClientRect(h, &rc);
-        FillRect((HDC)wp, &rc, GetSysColorBrush(COLOR_WINDOW));
+        Theme_Fill((HDC)wp, rc, Theme().pane);
+        RECT f = rc;
+        InflateRect(&f, -S(kHostInset) / 2, -S(kHostInset) / 2);
+        Theme_FillRound((HDC)wp, f, S(ThemeMetrics::kRadiusTile), Theme().pane, Theme().border);
         return 1;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-void MakeFonts(HFONT base) {
-    g_font = base;
-    LOGFONTW lf{};
-    GetObjectW(base, sizeof lf, &lf);
-    if (g_bold) DeleteObject(g_bold);
-    if (g_mono) DeleteObject(g_mono);
-    LOGFONTW b = lf;
-    b.lfWeight = FW_SEMIBOLD;
-    g_bold = CreateFontIndirectW(&b);
-    LOGFONTW m = lf;
-    wcscpy_s(m.lfFaceName, L"Consolas");
-    m.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-    g_mono = CreateFontIndirectW(&m);
-    SendMessageW(g_props, WM_SETFONT, (WPARAM)g_font, FALSE);
+// Polices du thème au ppp du volet (la police reçue ne sert que de signal : ppp ou réglage changé).
+void MakeFonts() {
+    const UINT dpi = (UINT)Dpi();
+    g_font = Theme_Font(ThemeFont::Ui, dpi);
+    g_bold = Theme_Font(ThemeFont::UiBold, dpi);
+    g_mono = Theme_Font(ThemeFont::Code, dpi);
+    SendMessageW(g_props, WM_SETFONT, (WPARAM)Theme_Font(ThemeFont::Small, dpi), FALSE);
     SendMessageW(g_text, WM_SETFONT, (WPARAM)g_mono, FALSE);
+    if (g_code && g_shown && g_shown->kind == K_TEXT && !g_shown->rtf.empty()) ShowCode(g_shown->rtf);
 }
 
 LRESULT CALLBACK PaneProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_SETFONT:
-            MakeFonts((HFONT)wp);
+            MakeFonts();
             Arrange();
             return 0;
         case WM_SIZE: Arrange(); return 0;
@@ -769,10 +835,10 @@ LRESULT CALLBACK PaneProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(h, &ps);
             return 0;
         }
-        case WM_CTLCOLORSTATIC:  // texte de l'aperçu (lecture seule) : fond blanc, comme l'Explorateur
-            SetBkColor((HDC)wp, GetSysColor(COLOR_WINDOW));
-            SetTextColor((HDC)wp, GetSysColor(COLOR_WINDOWTEXT));
-            return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+        case WM_CTLCOLORSTATIC:  // texte de l'aperçu (lecture seule) : fond et couleur du code
+            SetBkColor((HDC)wp, Theme().code);
+            SetTextColor((HDC)wp, Theme().text);
+            return (LRESULT)Theme_Brush(Theme().code);
         case P_RESULT: ShowResult((Result*)lp); return 0;
         case P_WRITTEN: {
             std::unique_ptr<WriteResult> w((WriteResult*)lp);
@@ -787,6 +853,20 @@ LRESULT CALLBACK PaneProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NOTIFY: {
             auto* n = (NMHDR*)lp;
             if (n->hwndFrom != g_props) break;
+            if (n->code == NM_CUSTOMDRAW) {  // clés atténuées, valeurs en texte normal
+                auto* cd = (NMLVCUSTOMDRAW*)lp;
+                switch (cd->nmcd.dwDrawStage) {
+                    case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+                    case CDDS_ITEMPREPAINT: return CDRF_NOTIFYSUBITEMDRAW;
+                    case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+                        const size_t i = (size_t)cd->nmcd.lItemlParam;
+                        const bool add = g_shown && i < g_shown->rows.size() && g_shown->rows[i].value.empty();
+                        cd->clrText = cd->iSubItem == 0 ? Theme().textDim : add ? Theme().textFaint : Theme().text;
+                        return CDRF_DODEFAULT;
+                    }
+                }
+                return CDRF_DODEFAULT;
+            }
             if (n->code == NM_DBLCLK) BeginEdit(((NMITEMACTIVATE*)lp)->iItem);
             else if (n->code == NM_RETURN ||
                      (n->code == LVN_KEYDOWN && ((NMLVKEYDOWN*)lp)->wVKey == VK_F2))
@@ -820,7 +900,8 @@ HWND Pane_Create(HWND parent, int id, std::function<void(const std::wstring&)> s
                               WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                               0, 0, 0, 0, g_pane, nullptr, inst, nullptr);
     ListView_SetExtendedListViewStyle(g_props, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    SetWindowTheme(g_props, L"Explorer", nullptr);
+    Theme_ApplyListView(g_props, Theme().pane);
+    SetWindowSubclass(g_props, PropsProc, 1, 0);
     LVCOLUMNW c{};
     c.mask = LVCF_WIDTH | LVCF_SUBITEM;
     c.cx = 100;
@@ -832,7 +913,8 @@ HWND Pane_Create(HWND parent, int id, std::function<void(const std::wstring&)> s
                                  ES_NOHIDESEL,
                              0, 0, 0, 0, g_pane, nullptr, inst, nullptr);
     SendMessageW(g_text, EM_SETLIMITTEXT, 0, 0);
-    SendMessageW(g_text, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6, 6));
+    SendMessageW(g_text, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    Theme_ApplyControl(g_text);  // barres de défilement sombres
     if (LoadLibraryW(L"Msftedit.dll")) {  // code coloré
         g_code = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
                                  WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
@@ -840,10 +922,13 @@ HWND Pane_Create(HWND parent, int id, std::function<void(const std::wstring&)> s
                                  0, 0, 0, 0, g_pane, nullptr, inst, nullptr);
         SendMessageW(g_code, EM_EXLIMITTEXT, 0, 16 << 20);
         SendMessageW(g_code, EM_SETTARGETDEVICE, 0, 1);  // pas de retour à la ligne
-        SendMessageW(g_code, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(6, 6));
+        SendMessageW(g_code, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+        SendMessageW(g_code, EM_SETBKGNDCOLOR, 0, (LPARAM)Theme().code);
+        Theme_ApplyControl(g_code);
     }
     g_host = CreateWindowExW(0, L"FastExplorerPreviewHost", L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, g_pane, nullptr,
                              inst, nullptr);
+    MakeFonts();  // polices du thème, même sans WM_SETFONT
     return g_pane;
 }
 
