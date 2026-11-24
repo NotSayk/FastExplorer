@@ -52,6 +52,17 @@ struct ThemeColors {
     COLORREF synComment, synKeyword, synString, synPreproc, synType, synNumber;
     // Boutons de la barre de titre
     COLORREF capMin, capMax, capClose, capCloseHover;
+    // Dialogues et contrôles (bloc D5)
+    COLORREF btnFill;       // bouton secondaire : blanc 4 % sur window
+    COLORREF btnFillHover;  // bouton secondaire survolé : blanc 8 %
+    COLORREF btnEdge;       // bordure du bouton secondaire : blanc 12 %
+    COLORREF accentHover;   // bouton principal survolé
+    COLORREF accentPressed; // bouton principal appuyé
+    COLORREF dangerHover;   // bouton danger survolé
+    COLORREF focusRing;     // halo de focus clavier
+    COLORREF infoBg;        // pastille d'icône info : accent 12 % sur window
+    COLORREF dangerBg;      // pastille d'icône danger : danger 14 %
+    COLORREF warnBg;        // pastille d'icône avertissement : warn 14 %
 };
 
 const ThemeColors& Theme();

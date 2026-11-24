@@ -1,5 +1,7 @@
 #include "columns.h"
 
+#include "dlg.h"
+
 #include "listing.h"
 
 #include <commctrl.h>
@@ -150,6 +152,13 @@ struct ChooseState {
 
 constexpr int ID_FILTER = 100, ID_LIST = 101;
 
+// Colonne unique sur toute la largeur visible : pas de défilement horizontal.
+void FitChoiceColumn(HWND list) {
+    RECT r{};
+    GetClientRect(list, &r);
+    ListView_SetColumnWidth(list, 0, std::max(0, (int)r.right));
+}
+
 void FillChoices(ChooseState& st) {
     wchar_t f[256] = {};
     GetWindowTextW(st.edit, f, 256);
@@ -168,98 +177,56 @@ void FillChoices(ChooseState& st) {
         ListView_SetCheckState(st.list, at, st.items[i].checked);
     }
     if (row) ListView_SetItemState(st.list, 0, LVIS_FOCUSED, LVIS_FOCUSED);
-    ListView_SetColumnWidth(st.list, 0, LVSCW_AUTOSIZE_USEHEADER);  // toute la largeur, sans défilement horizontal
+    FitChoiceColumn(st.list);
     SendMessageW(st.list, WM_SETREDRAW, TRUE, 0);
     st.filling = false;
 }
 
-INT_PTR CALLBACK ChooseProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = (ChooseState*)GetWindowLongPtrW(dlg, DWLP_USER);
-    switch (msg) {
-        case WM_INITDIALOG: {
-            st = (ChooseState*)lp;
-            SetWindowLongPtrW(dlg, DWLP_USER, lp);
-            const HFONT font = (HFONT)SendMessageW(dlg, WM_GETFONT, 0, 0);
-            RECT rc;
-            GetClientRect(dlg, &rc);
-            RECT u{7, 7, 50, 14};  // marge, bouton (unités de dialogue)
-            MapDialogRect(dlg, &u);
-            const int m = u.left, bw = u.right, bh = u.bottom, W = rc.right, H = rc.bottom;
-            auto make = [&](DWORD ex, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
-                HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, dlg, (HMENU)(INT_PTR)id,
-                                         nullptr, nullptr);
-                SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
-                return c;
-            };
-            st->edit = make(WS_EX_CLIENTEDGE, WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, m, m, W - 2 * m, bh, ID_FILTER);
-            Edit_SetCueBannerTextFocused(st->edit, L"Filtrer les propriétés", TRUE);
-            const int ly = m + bh + m / 2, lh = H - ly - bh - 2 * m;
-            st->list = make(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                            WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS, m, ly,
-                            W - 2 * m, lh, ID_LIST);
-            ListView_SetExtendedListViewStyle(st->list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            SetWindowTheme(st->list, L"Explorer", nullptr);
-            LVCOLUMNW c{};
-            c.mask = LVCF_WIDTH;
-            c.cx = W - 2 * m - GetSystemMetrics(SM_CXVSCROLL) - 4;
-            ListView_InsertColumn(st->list, 0, &c);
-            make(0, WC_BUTTONW, L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, W - 2 * bw - 2 * m, H - m - bh, bw, bh, IDOK);
-            make(0, WC_BUTTONW, L"Annuler", WS_TABSTOP, W - bw - m, H - m - bh, bw, bh, IDCANCEL);
-            FillChoices(*st);
-            // Entièrement visible sur l'écran de la fenêtre (centrée sur elle, elle peut déborder).
-            RECT wr;
-            GetWindowRect(dlg, &wr);
-            MONITORINFO mi{sizeof mi};
-            if (GetMonitorInfoW(MonitorFromWindow(dlg, MONITOR_DEFAULTTONEAREST), &mi)) {
-                const RECT& wa = mi.rcWork;
-                const int w = wr.right - wr.left, h = std::min<int>(wr.bottom - wr.top, wa.bottom - wa.top);
-                const int x = std::clamp<int>(wr.left, wa.left, std::max<int>(wa.left, wa.right - w));
-                const int y = std::clamp<int>(wr.top, wa.top, std::max<int>(wa.top, wa.bottom - h));
-                SetWindowPos(dlg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-            SetFocus(st->edit);
-            return FALSE;
-        }
-        case WM_COMMAND:
-            if (LOWORD(wp) == IDOK) {
-                // Nom d'abord ; les colonnes gardées restent à leur place ; les nouvelles à la fin.
-                std::vector<ColSpec> out{st->cols->empty() ? Columns_Builtin(COL_NAME) : st->cols->front()};
-                auto checked = [&](const ColSpec& c) {
-                    for (const auto& i : st->items)
-                        if (i.checked && SameCol(i.spec, c)) return true;
-                    return false;
-                };
-                for (size_t k = 1; k < st->cols->size(); ++k)
-                    if (checked((*st->cols)[k])) out.push_back((*st->cols)[k]);
-                for (const auto& i : st->items)
-                    if (i.checked && std::none_of(out.begin(), out.end(), [&](const ColSpec& c) { return SameCol(c, i.spec); }))
-                        out.push_back(i.spec);
-                *st->cols = std::move(out);
-                EndDialog(dlg, IDOK);
-                return TRUE;
-            }
-            if (LOWORD(wp) == IDCANCEL) {
-                EndDialog(dlg, IDCANCEL);
-                return TRUE;
-            }
-            if (LOWORD(wp) == ID_FILTER && HIWORD(wp) == EN_CHANGE) FillChoices(*st);
-            break;
-        case WM_NOTIFY: {
-            auto* h = (NMHDR*)lp;
-            if (st && h->hwndFrom == st->list && h->code == LVN_ITEMCHANGED && !st->filling) {
-                auto* nm = (NMLISTVIEW*)lp;
-                if ((nm->uChanged & LVIF_STATE) && ((nm->uNewState ^ nm->uOldState) & LVIS_STATEIMAGEMASK)) {
-                    LVITEMW it{};
-                    it.mask = LVIF_PARAM;
-                    it.iItem = nm->iItem;
-                    if (ListView_GetItem(st->list, &it) && (size_t)it.lParam < st->items.size())
-                        st->items[it.lParam].checked = ListView_GetCheckState(st->list, nm->iItem) != 0;
-                }
-            }
-            break;
-        }
-    }
-    return FALSE;
+// « OK » : Nom d'abord ; les colonnes gardées restent à leur place ; les nouvelles à la fin.
+void ApplyChoice(ChooseState& st) {
+    std::vector<ColSpec> out{st.cols->empty() ? Columns_Builtin(COL_NAME) : st.cols->front()};
+    auto checked = [&](const ColSpec& c) {
+        for (const auto& i : st.items)
+            if (i.checked && SameCol(i.spec, c)) return true;
+        return false;
+    };
+    for (size_t k = 1; k < st.cols->size(); ++k)
+        if (checked((*st.cols)[k])) out.push_back((*st.cols)[k]);
+    for (const auto& i : st.items)
+        if (i.checked && std::none_of(out.begin(), out.end(), [&](const ColSpec& c) { return SameCol(c, i.spec); }))
+            out.push_back(i.spec);
+    *st.cols = std::move(out);
+}
+
+// Ligne de la liste : fond (survol, sélection), case du thème, libellé.
+LRESULT DrawChoice(const ChooseState& st, NMLVCUSTOMDRAW* cd) {
+    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (cd->nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+    const int i = (int)cd->nmcd.dwItemSpec;
+    const size_t k = (size_t)cd->nmcd.lItemlParam;
+    if (k >= st.items.size()) return CDRF_DODEFAULT;
+    const ThemeColors& t = Theme();
+    const UINT dpi = GetDpiForWindow(st.list);
+    auto S = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
+    HDC dc = cd->nmcd.hdc;
+    RECT row{}, lab{};
+    ListView_GetItemRect(st.list, i, &row, LVIR_BOUNDS);
+    ListView_GetItemRect(st.list, i, &lab, LVIR_LABEL);
+    const bool sel = ListView_GetItemState(st.list, i, LVIS_SELECTED) != 0;
+    const COLORREF fill = sel ? (GetFocus() == st.list ? t.selFill : t.selFillInactive)
+                              : (cd->nmcd.uItemState & CDIS_HOT) ? t.hover : t.view;
+    Theme_Fill(dc, row, fill);
+    const int sz = S(13);
+    const int boxLeft = std::max((int)row.left + S(4), (int)(row.left + lab.left - sz) / 2);
+    RECT box{boxLeft, row.top + (row.bottom - row.top - sz) / 2, 0, 0};
+    box.right = box.left + sz;
+    box.bottom = box.top + sz;
+    Dlg_PaintCheckBox(dc, box, st.items[k].checked, false, true, (cd->nmcd.uItemState & CDIS_HOT) != 0);
+    RECT tr{std::max((int)lab.left, (int)box.right + S(8)), row.top, row.right - S(4), row.bottom};
+    const std::wstring& title = st.items[k].spec.title;
+    Theme_Text(dc, title.c_str(), (int)title.size(), tr, sel ? t.textHi : t.text, Theme_Font(ThemeFont::Ui, dpi),
+               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    return CDRF_SKIPDEFAULT;
 }
 
 }  // namespace
@@ -300,24 +267,56 @@ bool Columns_ChooseDialog(HWND owner, std::vector<ColSpec>& cols) {
     });
     for (const auto& c : props) add(c, false);
 
-    // Modèle de dialogue en mémoire : les contrôles sont créés à WM_INITDIALOG.
-    std::vector<WORD> t(sizeof(DLGTEMPLATE) / sizeof(WORD), 0);
-    auto* d = (DLGTEMPLATE*)t.data();
-    d->style = DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    d->cx = 240;
-    d->cy = 260;
-    t.push_back(0);  // pas de menu
-    t.push_back(0);  // classe par défaut
-    for (const wchar_t* s = L"Choisir les colonnes"; ; ++s) {
-        t.push_back(*s);
-        if (!*s) break;
-    }
-    t.push_back(9);
-    for (const wchar_t* s = L"Segoe UI"; ; ++s) {
-        t.push_back(*s);
-        if (!*s) break;
-    }
-    return DialogBoxIndirectParamW(nullptr, (DLGTEMPLATE*)t.data(), owner, ChooseProc, (LPARAM)&st) == IDOK;
+    Dlg dlg;
+    dlg.onInit = [&](Dlg& d) {
+        st.edit = Dlg_Edit(d.Hwnd(), ID_FILTER, L"", L"Filtrer les propriétés");
+        st.list = Dlg_List(d.Hwnd(), ID_LIST, LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                           LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        LVCOLUMNW c{};
+        c.mask = LVCF_WIDTH;
+        c.cx = d.S(300);
+        ListView_InsertColumn(st.list, 0, &c);
+        d.FooterButton(IDOK, L"OK", DlgBtn::Primary, true);
+        d.FooterButton(IDCANCEL, L"Annuler");
+        FillChoices(st);
+        d.initialFocus = st.edit;
+    };
+    dlg.onLayout = [&](Dlg& d, const RECT& b) {
+        Dlg_Place(st.edit, b.left, b.top, b.right - b.left, d.S(30));
+        Dlg_Place(st.list, b.left, b.top + d.S(40), b.right - b.left, std::max(0, (int)(b.bottom - b.top) - d.S(40)));
+        FitChoiceColumn(st.list);
+    };
+    dlg.onCommand = [&](Dlg& d, int id, int code, HWND) {
+        if (id == IDOK) {
+            ApplyChoice(st);
+            d.End(IDOK);
+            return true;
+        }
+        if (id == ID_FILTER && code == EN_CHANGE) {
+            FillChoices(st);
+            return true;
+        }
+        return false;
+    };
+    dlg.onNotify = [&](Dlg&, NMHDR* h, LRESULT& res) {
+        if (h->hwndFrom != st.list) return false;
+        if (h->code == NM_CUSTOMDRAW) {
+            res = DrawChoice(st, (NMLVCUSTOMDRAW*)h);
+            return true;
+        }
+        if (h->code == LVN_ITEMCHANGED && !st.filling) {
+            auto* nm = (NMLISTVIEW*)h;
+            if ((nm->uChanged & LVIF_STATE) && ((nm->uNewState ^ nm->uOldState) & LVIS_STATEIMAGEMASK)) {
+                LVITEMW it{};
+                it.mask = LVIF_PARAM;
+                it.iItem = nm->iItem;
+                if (ListView_GetItem(st.list, &it) && (size_t)it.lParam < st.items.size())
+                    st.items[it.lParam].checked = ListView_GetCheckState(st.list, nm->iItem) != 0;
+            }
+        }
+        return false;
+    };
+    return dlg.Run(owner, L"Choisir les colonnes", 380, 470) == IDOK;
 }
 
 // ───────────────────────────── Lecture des propriétés ─────────────────────────────
