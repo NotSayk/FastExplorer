@@ -1,5 +1,6 @@
 #include "navpane.h"
 
+#include "menu.h"
 #include "theme.h"
 #include "places.h"
 
@@ -488,6 +489,7 @@ HWND NavPane_Create(HWND parent, UINT id, UINT msg, NavHost host) {
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
     if (!g_tree) return nullptr;
     Theme_ApplyTreeView(g_tree, Theme().nav);
+    Tip_Apply(TreeView_GetToolTips(g_tree));
     const DWORD ex = TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS | TVS_EX_AUTOHSCROLL;
     TreeView_SetExtendedStyle(g_tree, ex, ex);
 

@@ -76,6 +76,11 @@ ThemeColors Build() {
     t.capMax = Hex(0x4A5370);
     t.capClose = Hex(0x3E6FD9);
     t.capCloseHover = Hex(0xDA4453);
+
+    t.popupBorder = Theme_Blend(kWhite, t.popup, 26);
+    t.popupSep = Theme_Blend(kWhite, t.popup, 18);
+    t.popupHot = Theme_Blend(t.accentHi, t.popup, 61);
+    t.tooltipBorder = Theme_Blend(kWhite, t.tooltip, 26);
     return t;
 }
 
