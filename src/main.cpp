@@ -2,6 +2,7 @@
 //
 //   FastExplorer.exe [dossier]
 //   FastExplorer.exe --bench <dossier> [--seq|--par]   (mesures, sortie console)
+//   FastExplorer.exe --glyphs <planche.png> | --appicon <app.ico>   (icônes, voir glyphs.h)
 //
 // Architecture :
 //   nt.*       accès à ntdll (NtQueryDirectoryFile)
@@ -24,6 +25,7 @@
 
 #include "win.h"
 
+#include "glyphs.h"
 #include "index.h"
 #include "listing.h"
 #include "nt.h"
@@ -111,6 +113,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         root += L'\\';
         return SetVolumeLabelW(root.c_str(), argv[3]) ? 0 : (int)GetLastError();
     }
+    // Planche de test des glyphes et génération de res\app.ico.
+    if (argc >= 3 && _wcsicmp(argv[1], L"--glyphs") == 0) return Glyph_RenderSheet(argv[2]);
+    if (argc >= 3 && _wcsicmp(argv[1], L"--appicon") == 0) return Glyph_WriteAppIcon(argv[2]);
     std::wstring start;
     if (argc >= 3 && _wcsicmp(argv[1], L"--bench") == 0) {
         if (argc >= 4 && _wcsicmp(argv[3], L"--seq") == 0) SetParallel(Parallel::Never);

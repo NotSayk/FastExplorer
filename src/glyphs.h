@@ -20,3 +20,11 @@ enum class Glyph {
 // Dessine le glyphe centré dans r, carré de `sizePx` (0 = min(largeur, hauteur)).
 // strokePx : épaisseur du trait (0 = 1,6 × échelle de sizePx/24).
 void Glyph_Draw(HDC dc, Glyph g, const RECT& r, COLORREF color, int sizePx = 0, float strokePx = 0);
+
+// Nom du glyphe (planche de test).
+const wchar_t* Glyph_Name(Glyph g);
+
+// « --glyphs <fichier.png> » : planche de tous les glyphes (14/16/20/32/48 px). 0 = succès.
+int Glyph_RenderSheet(const wchar_t* pngFile);
+// « --appicon <fichier.ico> » : icône de l'application (dossier + éclair), 16 à 256 px. 0 = succès.
+int Glyph_WriteAppIcon(const wchar_t* icoFile);

@@ -7514,7 +7514,8 @@ bool Ui_Create(HINSTANCE inst, int show, const std::wstring& start, const RECT* 
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));  // res\app.ico
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     wc.hbrBackground = Theme_Brush(Theme().window);
     wc.lpszClassName = L"FastExplorerWnd";
     if (!RegisterClassExW(&wc)) return false;

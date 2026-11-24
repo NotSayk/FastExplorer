@@ -35,7 +35,8 @@ if not exist "%OUT%" mkdir "%OUT%"
 
 if /i "%MODE%"=="test" goto :test
 
-cl %COMMON% %OPT% src\*.cpp /Fo%OUT%\ /Fd%OUT%\ /Fe%OUT%\FastExplorer.exe /link /SUBSYSTEM:WINDOWS %LOPT% || goto :fail
+rc /nologo /fo %OUT%\app.res res\app.rc || goto :fail
+cl %COMMON% %OPT% src\*.cpp %OUT%\app.res /Fo%OUT%\ /Fd%OUT%\ /Fe%OUT%\FastExplorer.exe /link /SUBSYSTEM:WINDOWS %LOPT% || goto :fail
 if /i "%MODE%"=="asan" call :copyasan
 goto :ok
 
