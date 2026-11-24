@@ -1,5 +1,7 @@
 #include "sessions.h"
 
+#include "dlg.h"
+
 #include <algorithm>
 #include <cwchar>
 
@@ -201,77 +203,29 @@ void SearchHistory_Clear() { WriteHistory({}); }
 
 // ───────────────────────────── Boîte de saisie ─────────────────────────────
 
-namespace {
-
-enum { ID_PROMPT = 100, ID_TEXT };
-
-struct AskState {
-    std::wstring prompt;
-    std::wstring* text;
-};
-
-INT_PTR CALLBACK AskProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = (AskState*)GetWindowLongPtrW(dlg, DWLP_USER);
-    switch (msg) {
-        case WM_INITDIALOG: {
-            st = (AskState*)lp;
-            SetWindowLongPtrW(dlg, DWLP_USER, lp);
-            const HFONT font = (HFONT)SendMessageW(dlg, WM_GETFONT, 0, 0);
-            auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w, int h,
-                            DWORD ex = 0) {
-                RECT r{x, y, x + w, y + h};
-                MapDialogRect(dlg, &r);
-                HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, r.left, r.top, r.right - r.left,
-                                         r.bottom - r.top, dlg, (HMENU)(INT_PTR)id, nullptr, nullptr);
-                SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
-                return c;
-            };
-            make(L"STATIC", st->prompt.c_str(), SS_LEFT | SS_NOPREFIX, ID_PROMPT, 7, 7, 206, 10);
-            HWND ed = make(L"EDIT", st->text->c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, ID_TEXT, 7, 19, 206, 13);
-            SendMessageW(ed, EM_LIMITTEXT, 200, 0);
-            make(L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, 109, 40, 50, 14);
-            make(L"BUTTON", L"Annuler", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, 163, 40, 50, 14);
-            SetFocus(ed);
-            SendMessageW(ed, EM_SETSEL, 0, -1);
-            return FALSE;  // focus déjà placé
-        }
-        case WM_COMMAND:
-            if (LOWORD(wp) == IDOK) {
-                HWND ed = GetDlgItem(dlg, ID_TEXT);
-                std::wstring t(GetWindowTextLengthW(ed) + 1, L'\0');
-                t.resize(GetWindowTextW(ed, t.data(), (int)t.size()));
-                *st->text = Trim(t);
-                EndDialog(dlg, st->text->empty() ? IDCANCEL : IDOK);
-                return TRUE;
-            }
-            if (LOWORD(wp) == IDCANCEL) {
-                EndDialog(dlg, IDCANCEL);
-                return TRUE;
-            }
-            break;
-    }
-    return FALSE;
-}
-
-}  // namespace
-
 bool AskText(HWND owner, const std::wstring& title, const std::wstring& prompt, std::wstring& text) {
-    AskState st{prompt, &text};
-    std::vector<WORD> t(sizeof(DLGTEMPLATE) / sizeof(WORD), 0);
-    auto* d = (DLGTEMPLATE*)t.data();
-    d->style = DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    d->cx = 220;
-    d->cy = 62;
-    t.push_back(0);  // pas de menu
-    t.push_back(0);  // classe par défaut
-    for (const wchar_t* s = title.c_str();; ++s) {
-        t.push_back(*s);
-        if (!*s) break;
-    }
-    t.push_back(9);
-    for (const wchar_t* s = L"Segoe UI";; ++s) {
-        t.push_back(*s);
-        if (!*s) break;
-    }
-    return DialogBoxIndirectParamW(nullptr, (DLGTEMPLATE*)t.data(), owner, AskProc, (LPARAM)&st) == IDOK;
+    enum { ID_PROMPT = 100, ID_TEXT };
+    Dlg d;
+    HWND label = nullptr, ed = nullptr;
+    d.onInit = [&](Dlg& d) {
+        label = Dlg_Label(d.Hwnd(), ID_PROMPT, prompt, Theme().textDim);
+        ed = Dlg_Edit(d.Hwnd(), ID_TEXT, text);
+        SendMessageW(ed, EM_LIMITTEXT, 200, 0);
+        d.FooterButton(IDOK, L"OK", DlgBtn::Primary, true);
+        d.FooterButton(IDCANCEL, L"Annuler");
+        d.initialFocus = ed;  // texte tout sélectionné
+    };
+    d.onLayout = [&](Dlg& d, const RECT& b) {
+        Dlg_Place(label, b.left, b.top, b.right - b.left, d.S(18));
+        Dlg_Place(ed, b.left, b.top + d.S(24), b.right - b.left, d.S(30));
+    };
+    d.onCommand = [&](Dlg& d, int id, int, HWND) {
+        if (id != IDOK) return false;
+        std::wstring t(GetWindowTextLengthW(ed) + 1, L'\0');
+        t.resize(GetWindowTextW(ed, t.data(), (int)t.size()));
+        text = Trim(t);
+        d.End(text.empty() ? IDCANCEL : IDOK);
+        return true;
+    };
+    return d.Run(owner, title, 420, 16 + 24 + 30 + 16 + 54) == IDOK;
 }

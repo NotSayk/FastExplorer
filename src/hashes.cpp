@@ -1,5 +1,7 @@
 #include "hashes.h"
 
+#include "dlg.h"
+
 #include <bcrypt.h>
 #include <commctrl.h>
 
@@ -69,11 +71,9 @@ struct Work {
 };
 
 struct Dialog {
-    HWND wnd = nullptr, out = nullptr, cmp = nullptr, cmpRes = nullptr, prog = nullptr;
+    HWND wnd = nullptr, out = nullptr, cmp = nullptr, cmpRes = nullptr, prog = nullptr, bar = nullptr, cmpLabel = nullptr;
     std::shared_ptr<Work> work;
     size_t shownCount = (size_t)-1;
-    bool done = false;
-    HFONT mono = nullptr;
 };
 Dialog* g_dlg = nullptr;
 
@@ -129,6 +129,7 @@ void Compare(Dialog& d) {
     const std::wstring want = Hash_Normalize(buf);
     if (want.empty()) {
         SetWindowTextW(d.cmpRes, L"");
+        Dlg_SetFieldEdge(d.cmp, CLR_INVALID);
         return;
     }
     std::wstring res = L"✗ Aucune empreinte ne correspond";
@@ -141,6 +142,10 @@ void Compare(Dialog& d) {
     }
     if (d.work->done.size() < d.work->paths.size() && res[0] == L'✗') res = L"Calcul en cours…";
     SetWindowTextW(d.cmpRes, res.c_str());
+    const ThemeColors& t = Theme();
+    const COLORREF c = res[0] == L'✓' ? t.ok : res[0] == L'✗' ? t.danger : CLR_INVALID;
+    Dlg_SetColor(d.cmpRes, c == CLR_INVALID ? t.textDim : c);
+    Dlg_SetFieldEdge(d.cmp, c);
 }
 
 void Refresh(Dialog& d) {
@@ -162,38 +167,8 @@ void Refresh(Dialog& d) {
                               : L"Calcul… " + std::to_wstring(total ? (int)(bytes * 100 / total) : 0) + L" % (" +
                                     std::to_wstring(n + 1) + L"/" + std::to_wstring(d.work->paths.size()) + L")";
     SetWindowTextW(d.prog, p.c_str());
+    Dlg_SetProgress(d.bar, finished ? 1.0 : total ? (double)bytes / (double)total : 0.0);
 }
-
-LRESULT CALLBACK DlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
-    Dialog* d = g_dlg;
-    switch (msg) {
-        case WM_HASH_PROGRESS:
-            if (d) Refresh(*d);
-            return 0;
-        case WM_COMMAND:
-            if (!d) return 0;
-            if (LOWORD(wp) == ID_CMP && HIWORD(wp) == EN_CHANGE) Compare(*d);
-            if (LOWORD(wp) == ID_COPY) SetClipboard(h, Report(*d, true));
-            if (LOWORD(wp) == ID_COPYALL) SetClipboard(h, Report(*d, false));
-            if (LOWORD(wp) == ID_CLOSE || LOWORD(wp) == IDCANCEL) d->done = true;
-            return 0;
-        case WM_CTLCOLORSTATIC:
-            if (d && (HWND)lp == d->cmpRes) {
-                wchar_t c[2] = {};
-                GetWindowTextW(d->cmpRes, c, 2);
-                SetBkMode((HDC)wp, TRANSPARENT);
-                SetTextColor((HDC)wp, c[0] == L'✓' ? RGB(0, 128, 0) : c[0] == L'✗' ? RGB(190, 0, 0) : GetSysColor(COLOR_WINDOWTEXT));
-                return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
-            }
-            break;
-        case WM_CLOSE:
-            if (d) d->done = true;
-            return 0;
-    }
-    return DefWindowProcW(h, msg, wp, lp);
-}
-
-int Px(HWND h, int v) { return MulDiv(v, (int)GetDpiForWindow(h), 96); }
 
 }  // namespace
 
@@ -255,16 +230,8 @@ std::wstring Hash_Normalize(const std::wstring& s) {
 }
 
 void Hash_Show(HWND owner, HFONT font, std::vector<std::wstring> paths) {
+    (void)font;  // police du thème
     if (g_dlg || paths.empty()) return;
-    WNDCLASSEXW wc{sizeof wc};
-    if (!GetClassInfoExW(GetModuleHandleW(nullptr), L"FastExplorerHashes", &wc)) {
-        wc.lpfnWndProc = DlgProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-        wc.lpszClassName = L"FastExplorerHashes";
-        RegisterClassExW(&wc);
-    }
     Dialog d;
     d.work = std::make_shared<Work>();
     d.work->paths = std::move(paths);
@@ -274,92 +241,90 @@ void Hash_Show(HWND owner, HFONT font, std::vector<std::wstring> paths) {
             d.work->total += (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
     }
     g_dlg = &d;
-    RECT ow;
-    GetWindowRect(owner, &ow);
-    MONITORINFO mi{sizeof mi};
-    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
-    const int w = std::min<int>(Px(owner, 820), mi.rcWork.right - mi.rcWork.left);
-    const int hgt = std::min<int>(Px(owner, 460), mi.rcWork.bottom - mi.rcWork.top);
-    const int x = std::clamp<int>((ow.left + ow.right - w) / 2, mi.rcWork.left, mi.rcWork.right - w);
-    const int y = std::clamp<int>((ow.top + ow.bottom - hgt) / 2, mi.rcWork.top, mi.rcWork.bottom - hgt);
-    d.wnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"FastExplorerHashes", L"Empreintes des fichiers",
-                            WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, hgt, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
-    RECT rc;
-    GetClientRect(d.wnd, &rc);
-    const int m = Px(owner, 10), line = Px(owner, 26), btnW = Px(owner, 130);
-    auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int px, int py, int pw, int ph, DWORD ex = 0) {
-        HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, px, py, pw, ph, d.wnd, (HMENU)(INT_PTR)id,
-                                 GetModuleHandleW(nullptr), nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-        return c;
+    const ThemeColors& t = Theme();
+    Dlg dlg;
+    dlg.resizable = true;
+    dlg.minWidth96 = 640;
+    dlg.minHeight96 = 320;
+    dlg.onInit = [&](Dlg& w) {
+        d.wnd = w.Hwnd();
+        // Empreintes en police Code, dans un champ en lecture seule (sélectionnable).
+        d.out = Dlg_Edit(d.wnd, ID_OUT, L"", L"",
+                         WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL, ThemeFont::Code);
+        d.cmpLabel = Dlg_Label(d.wnd, 0, L"Comparer avec :", t.textDim, ThemeFont::Ui, SS_LEFT | SS_CENTERIMAGE);
+        d.cmp = Dlg_Edit(d.wnd, ID_CMP, L"", L"Collez l'empreinte publiée (MD5, SHA-1 ou SHA-256)", ES_AUTOHSCROLL,
+                         ThemeFont::Code);
+        d.cmpRes = Dlg_Label(d.wnd, ID_CMPRES, L"", t.textDim, ThemeFont::Ui, SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        d.bar = Dlg_Progress(d.wnd, 0);
+        d.prog = Dlg_Label(d.wnd, ID_PROG, L"", t.textDim, ThemeFont::Small, SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS);
+        w.FooterButton(ID_COPY, L"Copier SHA-256");
+        w.FooterButton(ID_COPYALL, L"Copier tout");
+        w.FooterButton(ID_CLOSE, L"Fermer", DlgBtn::Primary, true);
+        w.initialFocus = d.cmp;
     };
-    const int bottom = rc.bottom - m - line;
-    const int cmpY = bottom - m - line;
-    d.out = make(L"EDIT", L"", WS_BORDER | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
-                 ID_OUT, m, m, rc.right - 2 * m, cmpY - 2 * m);
-    LOGFONTW lf{};
-    GetObjectW(font, sizeof lf, &lf);
-    wcscpy_s(lf.lfFaceName, L"Consolas");
-    lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-    d.mono = CreateFontIndirectW(&lf);
-    SendMessageW(d.out, WM_SETFONT, (WPARAM)d.mono, TRUE);
-    make(L"STATIC", L"Comparer avec :", SS_CENTERIMAGE, 0, m, cmpY, Px(owner, 120), line);
-    d.cmp = make(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, ID_CMP, m + Px(owner, 125), cmpY, Px(owner, 380), line);
-    SendMessageW(d.cmp, EM_SETCUEBANNER, TRUE, (LPARAM)L"Collez l'empreinte publiée (MD5, SHA-1 ou SHA-256)");
-    d.cmpRes = make(L"STATIC", L"", SS_CENTERIMAGE | SS_ENDELLIPSIS, ID_CMPRES, m + Px(owner, 515), cmpY,
-                    rc.right - m - (m + Px(owner, 515)), line);
-    d.prog = make(L"STATIC", L"", SS_CENTERIMAGE, ID_PROG, m, bottom, Px(owner, 260), line);
-    make(L"BUTTON", L"Copier SHA-256", WS_TABSTOP | BS_PUSHBUTTON, ID_COPY, rc.right - 3 * (btnW + m), bottom, btnW, line);
-    make(L"BUTTON", L"Copier tout", WS_TABSTOP | BS_PUSHBUTTON, ID_COPYALL, rc.right - 2 * (btnW + m), bottom, btnW, line);
-    make(L"BUTTON", L"Fermer", WS_TABSTOP | BS_DEFPUSHBUTTON, ID_CLOSE, rc.right - (btnW + m), bottom, btnW, line);
-
-    std::shared_ptr<Work> work = d.work;
-    HWND wnd = d.wnd;
-    std::thread([work, wnd] {
-        uint64_t before = 0;
-        ULONGLONG lastPost = 0;
-        for (const auto& p : work->paths) {
-            FileHashes h = Hash_File(p, &work->cancel, [&](uint64_t n) {
+    dlg.onLayout = [&](Dlg& w, const RECT& b) {
+        const int line = w.S(30), labelW = w.S(130);
+        const int cmpY = b.bottom - line;
+        Dlg_Place(d.out, b.left, b.top, b.right - b.left, std::max(0, cmpY - w.S(12) - (int)b.top));
+        Dlg_Place(d.cmpLabel, b.left, cmpY, labelW, line);
+        const int cmpW = std::min(w.S(420), std::max(w.S(160), (int)(b.right - b.left) - labelW - w.S(220)));
+        Dlg_Place(d.cmp, b.left + labelW, cmpY, cmpW, line);
+        const int resX = b.left + labelW + cmpW + w.S(12);
+        Dlg_Place(d.cmpRes, resX, cmpY, std::max(0, (int)b.right - resX), line);
+        const RECT f = w.FooterLeft();
+        const int barW = std::min(w.S(140), std::max(0, (int)(f.right - f.left) / 2));
+        Dlg_Place(d.bar, f.left, (f.top + f.bottom) / 2 - w.S(2), barW, w.S(4));
+        Dlg_Place(d.prog, f.left + barW + w.S(10), f.top, std::max(0, (int)(f.right - f.left) - barW - w.S(10)),
+                  f.bottom - f.top);
+    };
+    dlg.onCommand = [&](Dlg& w, int id, int code, HWND) {
+        if (id == ID_CMP && code == EN_CHANGE) Compare(d);
+        else if (id == ID_COPY) SetClipboard(w.Hwnd(), Report(d, true));
+        else if (id == ID_COPYALL) SetClipboard(w.Hwnd(), Report(d, false));
+        else if (id == ID_CLOSE || id == IDCANCEL) w.End(IDCANCEL);
+        else return false;
+        return true;
+    };
+    dlg.onMessage = [&](Dlg&, UINT msg, WPARAM, LPARAM, LRESULT& res) {
+        if (msg != WM_HASH_PROGRESS) return false;
+        Refresh(d);
+        res = 0;
+        return true;
+    };
+    // Le calcul démarre à la création de la fenêtre (elle reçoit la progression).
+    auto start = dlg.onInit;
+    dlg.onInit = [&, start](Dlg& w) {
+        start(w);
+        std::shared_ptr<Work> work = d.work;
+        HWND wnd = d.wnd;
+        std::thread([work, wnd] {
+            uint64_t before = 0;
+            ULONGLONG lastPost = 0;
+            for (const auto& p : work->paths) {
+                FileHashes h = Hash_File(p, &work->cancel, [&](uint64_t n) {
+                    {
+                        std::lock_guard<std::mutex> l(work->lock);
+                        work->bytes = before + n;
+                    }
+                    if (GetTickCount64() - lastPost > 150) {
+                        lastPost = GetTickCount64();
+                        PostMessageW(wnd, WM_HASH_PROGRESS, 0, 0);
+                    }
+                });
+                if (work->cancel) return;
+                WIN32_FILE_ATTRIBUTE_DATA a{};
+                if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a)) before += (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
                 {
                     std::lock_guard<std::mutex> l(work->lock);
-                    work->bytes = before + n;
+                    work->done.push_back(std::move(h));
+                    work->bytes = before;
                 }
-                if (GetTickCount64() - lastPost > 150) {
-                    lastPost = GetTickCount64();
-                    PostMessageW(wnd, WM_HASH_PROGRESS, 0, 0);
-                }
-            });
-            if (work->cancel) return;
-            WIN32_FILE_ATTRIBUTE_DATA a{};
-            if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a)) before += (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
-            {
-                std::lock_guard<std::mutex> l(work->lock);
-                work->done.push_back(std::move(h));
-                work->bytes = before;
+                PostMessageW(wnd, WM_HASH_PROGRESS, 0, 0);
             }
-            PostMessageW(wnd, WM_HASH_PROGRESS, 0, 0);
-        }
-    }).detach();
-
-    Refresh(d);
-    EnableWindow(owner, FALSE);
-    ShowWindow(d.wnd, SW_SHOW);
-    SetFocus(d.cmp);
-    MSG msg{};
-    while (!d.done && GetMessageW(&msg, nullptr, 0, 0)) {
-        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            d.done = true;
-            continue;
-        }
-        if (IsDialogMessageW(d.wnd, &msg)) continue;
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    if (msg.message == WM_QUIT) PostQuitMessage((int)msg.wParam);
+        }).detach();
+        Refresh(d);
+    };
+    dlg.Run(owner, L"Empreintes des fichiers", 820, 460);
     d.work->cancel = true;  // le thread s'arrête au prochain bloc lu
-    EnableWindow(owner, TRUE);
-    DestroyWindow(d.wnd);
-    if (d.mono) DeleteObject(d.mono);
-    SetForegroundWindow(owner);
     g_dlg = nullptr;
 }

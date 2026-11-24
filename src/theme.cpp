@@ -81,6 +81,16 @@ ThemeColors Build() {
     t.popupSep = Theme_Blend(kWhite, t.popup, 18);
     t.popupHot = Theme_Blend(t.accentHi, t.popup, 61);
     t.tooltipBorder = Theme_Blend(kWhite, t.tooltip, 26);
+    t.btnFill = Theme_Blend(kWhite, t.window, 10);
+    t.btnFillHover = Theme_Blend(kWhite, t.window, 20);
+    t.btnEdge = Theme_Blend(kWhite, t.window, 31);
+    t.accentHover = Theme_Blend(t.accentHi, t.accent, 60);
+    t.accentPressed = Theme_Blend(t.titlebar, t.accent, 50);
+    t.dangerHover = Theme_Blend(kWhite, t.danger, 30);
+    t.focusRing = t.accentHi;
+    t.infoBg = Theme_Blend(t.accent, t.window, 31);
+    t.dangerBg = Theme_Blend(t.danger, t.window, 36);
+    t.warnBg = Theme_Blend(t.warn, t.window, 36);
     return t;
 }
 
@@ -122,6 +132,8 @@ FontSpec SpecOf(ThemeFont f) {
     return {12.f, FW_NORMAL};
 }
 
+// Les caches sont partagés entre threads (dialogue ouvert depuis le thread d'une copie).
+SRWLOCK g_cacheLock = SRWLOCK_INIT;
 std::unordered_map<uint64_t, HFONT> g_fonts;
 std::unordered_map<COLORREF, HBRUSH> g_brushes;
 std::unordered_map<uint64_t, HPEN> g_pens;
@@ -187,6 +199,10 @@ const wchar_t* Theme_FontFace() {
 }
 
 HFONT Theme_Font(ThemeFont f, UINT dpi) {
+    AcquireSRWLockExclusive(&g_cacheLock);
+    struct Unlock {
+        ~Unlock() { ReleaseSRWLockExclusive(&g_cacheLock); }
+    } unlock;
     const uint64_t key = ((uint64_t)dpi << 8) | (uint64_t)f;
     if (auto it = g_fonts.find(key); it != g_fonts.end()) return it->second;
     const FontSpec s = SpecOf(f);
@@ -202,11 +218,19 @@ HFONT Theme_Font(ThemeFont f, UINT dpi) {
 }
 
 HBRUSH Theme_Brush(COLORREF c) {
+    AcquireSRWLockExclusive(&g_cacheLock);
+    struct Unlock {
+        ~Unlock() { ReleaseSRWLockExclusive(&g_cacheLock); }
+    } unlock;
     if (auto it = g_brushes.find(c); it != g_brushes.end()) return it->second;
     return g_brushes[c] = CreateSolidBrush(c);
 }
 
 HPEN Theme_Pen(COLORREF c, int width) {
+    AcquireSRWLockExclusive(&g_cacheLock);
+    struct Unlock {
+        ~Unlock() { ReleaseSRWLockExclusive(&g_cacheLock); }
+    } unlock;
     const uint64_t key = ((uint64_t)width << 32) | c;
     if (auto it = g_pens.find(key); it != g_pens.end()) return it->second;
     return g_pens[key] = CreatePen(PS_SOLID, width, c);

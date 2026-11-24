@@ -12,6 +12,7 @@
 #include "fileops.h"
 #include "foldersize.h"
 #include "defexp.h"
+#include "dlg.h"
 #include "git.h"
 #include "groups.h"
 #include "hashes.h"
@@ -3899,10 +3900,17 @@ void OnEndLabelEdit(const NMLVDISPINFOW* di) {
     }
     const int idx = FindEntryByName(old);
     if (idx >= 0 && !E(idx).isDir() && _wcsicmp(PathFindExtensionW(old.c_str()), PathFindExtensionW(name.c_str())) != 0 &&
-        MessageBoxW(g_hwnd,
-                    L"Si vous modifiez l'extension du nom de fichier, le fichier risque de devenir inutilisable.\n\n"
-                    L"Voulez-vous vraiment la modifier ?",
-                    L"Renommer", MB_YESNO | MB_ICONWARNING) != IDYES)
+        [] {
+            DlgAsk ask;
+            ask.title = L"Renommer";
+            ask.icon = DlgIcon::Warning;
+            ask.instruction = L"Voulez-vous vraiment la modifier ?";
+            ask.text = L"Si vous modifiez l'extension du nom de fichier, le fichier risque de devenir inutilisable.";
+            ask.buttons = {{IDYES, L"Oui", DlgBtn::Primary}, {IDNO, L"Non"}};
+            ask.defaultId = IDYES;
+            ask.cancelId = IDNO;
+            return Dlg_Ask(g_hwnd, ask);
+        }() != IDYES)
         return;
     FileOp op;
     op.kind = FileOpKind::Rename;
@@ -6123,42 +6131,32 @@ void WhoUses(const std::vector<int>& entries) {
         Flash(L"Aucune application n'utilise " + what + L" (selon le Gestionnaire de redémarrage de Windows)");
         return;
     }
-    std::vector<std::wstring> labels;
-    std::vector<TASKDIALOG_BUTTON> radios;
+    enum { ID_SWITCH = 100, ID_CLOSE = 101 };
+    DlgAsk ask;
+    ask.title = L"Qui utilise ce fichier ?";
+    ask.icon = DlgIcon::Info;
+    ask.instruction = what + (paths.size() == 1 ? L" est utilisé par " : L" sont utilisés par ") +
+                      Plural(lockers.size(), L"application", L"applications");
+    ask.text =
+        L"Ces applications gardent le fichier ouvert : il ne peut pas être supprimé, déplacé ou renommé tant "
+        L"qu'elles ne l'ont pas fermé. « Demander la fermeture » fait comme la croix de la fenêtre : "
+        L"l'application peut proposer d'enregistrer.";
     for (size_t i = 0; i < lockers.size(); ++i) {
         const Locker& l = lockers[i];
         std::wstring s = l.app + L"  (processus " + std::to_wstring(l.pid) + L")";
         if (l.service) s += L" — service";
         if (l.explorer) s += L" — Explorateur Windows";
-        labels.push_back(std::move(s));
+        ask.radios.push_back({(int)(1000 + i), std::move(s)});
     }
-    for (size_t i = 0; i < labels.size(); ++i) radios.push_back({(int)(1000 + i), labels[i].c_str()});
-    enum { ID_SWITCH = 100, ID_CLOSE = 101 };
-    TASKDIALOG_BUTTON buttons[] = {{ID_SWITCH, L"Basculer vers l'application"},
-                                   {ID_CLOSE, L"Demander la fermeture"},
-                                   {IDCANCEL, L"Fermer"}};
-    const std::wstring main = what + (paths.size() == 1 ? L" est utilisé par " : L" sont utilisés par ") +
-                              Plural(lockers.size(), L"application", L"applications");
-    const std::wstring content =
-        L"Ces applications gardent le fichier ouvert : il ne peut pas être supprimé, déplacé ou renommé tant "
-        L"qu'elles ne l'ont pas fermé. « Demander la fermeture » fait comme la croix de la fenêtre : "
-        L"l'application peut proposer d'enregistrer.";
-    TASKDIALOGCONFIG c{sizeof c};
-    c.hwndParent = g_hwnd;
-    c.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
-    c.pszWindowTitle = L"Qui utilise ce fichier ?";
-    c.pszMainIcon = TD_INFORMATION_ICON;
-    c.pszMainInstruction = main.c_str();
-    c.pszContent = content.c_str();
-    c.cButtons = _countof(buttons);
-    c.pButtons = buttons;
-    c.nDefaultButton = ID_SWITCH;
-    c.cRadioButtons = (UINT)radios.size();
-    c.pRadioButtons = radios.data();
-    c.nDefaultRadioButton = 1000;
-    int pressed = IDCANCEL, radio = 1000;
-    if (FAILED(TaskDialogIndirect(&c, &pressed, &radio, nullptr)) || pressed == IDCANCEL) return;
-    const size_t k = (size_t)(radio - 1000);
+    ask.radio = 1000;
+    ask.buttons = {{ID_SWITCH, L"Basculer vers l'application", DlgBtn::Primary},
+                   {ID_CLOSE, L"Demander la fermeture"},
+                   {IDCANCEL, L"Fermer"}};
+    ask.defaultId = ID_SWITCH;
+    ask.width96 = 520;
+    const int pressed = Dlg_Ask(g_hwnd, ask);
+    if (!pressed || pressed == IDCANCEL) return;
+    const size_t k = (size_t)(ask.radio - 1000);
     if (k >= lockers.size()) return;
     const Locker& l = lockers[k];
     const std::vector<HWND> wins = WindowsOf(l.pid);
@@ -6194,25 +6192,18 @@ bool BrokenShortcut(const std::wstring& lnk, const std::wstring& target) {
     const std::wstring leaf = LeafOf(target);
     enum { ID_RESOLVE = 100, ID_SEARCH = 101, ID_DELETE = 102 };
     const std::wstring searchText = L"Chercher « " + leaf + L" » dans tout le PC";
-    TASKDIALOG_BUTTON buttons[] = {{ID_RESOLVE, L"Retrouver la cible\nComme Windows : suivi des fichiers déplacés"},
-                                   {ID_SEARCH, searchText.c_str()},
-                                   {ID_DELETE, L"Supprimer le raccourci"},
-                                   {IDCANCEL, L"Annuler"}};
-    const std::wstring content = (driveGone ? L"Le lecteur " + root + L" n'est pas disponible.\n\n" : L"") +
-                                 L"Cible : " + target;
-    const std::wstring main = L"La cible du raccourci « " + Archive_Stem(LeafOf(lnk)) + L" » a disparu";
-    TASKDIALOGCONFIG c{sizeof c};
-    c.hwndParent = g_hwnd;
-    c.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS;
-    c.pszWindowTitle = L"Raccourci";
-    c.pszMainIcon = TD_WARNING_ICON;
-    c.pszMainInstruction = main.c_str();
-    c.pszContent = content.c_str();
-    c.cButtons = _countof(buttons);
-    c.pButtons = buttons;
-    c.nDefaultButton = ID_RESOLVE;
-    int pressed = IDCANCEL;
-    if (FAILED(TaskDialogIndirect(&c, &pressed, nullptr, nullptr))) return false;
+    DlgAsk ask;
+    ask.title = L"Raccourci";
+    ask.icon = DlgIcon::Warning;
+    ask.instruction = L"La cible du raccourci « " + Archive_Stem(LeafOf(lnk)) + L" » a disparu";
+    ask.text = (driveGone ? L"Le lecteur " + root + L" n'est pas disponible.\n\n" : L"") + L"Cible : " + target;
+    ask.buttons = {{ID_RESOLVE, L"Retrouver la cible\nComme Windows : suivi des fichiers déplacés", DlgBtn::Link},
+                   {ID_SEARCH, searchText, DlgBtn::Link},
+                   {ID_DELETE, L"Supprimer le raccourci", DlgBtn::Link},
+                   {IDCANCEL, L"Annuler"}};
+    ask.defaultId = ID_RESOLVE;
+    const int pressed = Dlg_Ask(g_hwnd, ask);
+    if (!pressed) return false;
     if (pressed == ID_RESOLVE) {
         IShellLinkW* sl = nullptr;
         IPersistFile* pf = nullptr;
@@ -6307,120 +6298,215 @@ void BatchUpdate(HWND dlg, BatchState& st) {
         if (bad) info += L", " + Plural(bad, L"nom refusé", L"noms refusés") + L" (voir « État »)";
     }
     SetDlgItemTextW(dlg, ID_BR_INFO, info.c_str());
+    Dlg_SetColor(GetDlgItem(dlg, ID_BR_INFO), !st.error.empty() || bad ? Theme().danger : Theme().textDim);
     EnableWindow(GetDlgItem(dlg, IDOK), st.error.empty() && changed > 0 && bad == 0);
     HWND list = GetDlgItem(dlg, ID_BR_LIST);
     ListView_SetItemCountEx(list, (int)st.items.size(), LVSICF_NOSCROLL);
     InvalidateRect(list, nullptr, FALSE);
 }
 
-INT_PTR CALLBACK BatchProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = (BatchState*)GetWindowLongPtrW(dlg, DWLP_USER);
-    switch (msg) {
-        case WM_INITDIALOG: {
-            st = (BatchState*)lp;
-            SetWindowLongPtrW(dlg, DWLP_USER, lp);
-            const HFONT font = (HFONT)SendMessageW(dlg, WM_GETFONT, 0, 0);
-            auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w, int h,
-                            DWORD ex = 0) {
-                RECT r{x, y, x + w, y + h};
-                MapDialogRect(dlg, &r);
-                HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, r.left, r.top, r.right - r.left,
-                                         r.bottom - r.top, dlg, (HMENU)(INT_PTR)id, nullptr, nullptr);
-                SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
-                return c;
-            };
-            const DWORD edit = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
-            make(L"STATIC", L"Rechercher :", SS_LEFT, -1, 7, 9, 58, 10);
-            HWND find = make(L"EDIT", L"", edit, ID_BR_FIND, 66, 7, 140, 13);
-            make(L"STATIC", L"Remplacer par :", SS_LEFT, -1, 214, 9, 58, 10);
-            make(L"EDIT", L"", edit, ID_BR_REPL, 273, 7, 140, 13);
-            make(L"BUTTON", L"Expression régulière", WS_TABSTOP | BS_AUTOCHECKBOX, ID_BR_REGEX, 66, 24, 100, 12);
-            make(L"BUTTON", L"Respecter la casse", WS_TABSTOP | BS_AUTOCHECKBOX, ID_BR_MATCHCASE, 170, 24, 90, 12);
-            make(L"BUTTON", L"Inclure l'extension", WS_TABSTOP | BS_AUTOCHECKBOX, ID_BR_WITHEXT, 264, 24, 100, 12);
-            make(L"STATIC", L"Nouveau nom :", SS_LEFT, -1, 7, 43, 58, 10);
-            make(L"EDIT", L"{nom}", edit, ID_BR_PATTERN, 66, 41, 140, 13);
-            make(L"STATIC", L"Casse :", SS_LEFT, -1, 214, 43, 58, 10);
-            HWND cs = make(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, ID_BR_CASE, 273, 41, 140, 90);
-            for (const wchar_t* s : {L"Inchangée", L"minuscules", L"MAJUSCULES", L"Majuscule À Chaque Mot",
-                                     L"Majuscule au début"})
-                SendMessageW(cs, CB_ADDSTRING, 0, (LPARAM)s);
-            SendMessageW(cs, CB_SETCURSEL, 0, 0);
-            make(L"STATIC", L"{nom}  {n}  {n:3}  {ext}  {date}  {dossier}", SS_LEFT | SS_NOPREFIX, ID_BR_HELP, 66, 57,
-                 200, 10);
-            make(L"STATIC", L"Compteur :", SS_LEFT, -1, 214, 59, 58, 10);
-            make(L"EDIT", L"1", edit | ES_NUMBER, ID_BR_START, 273, 57, 40, 13);
-            make(L"STATIC", L"pas", SS_RIGHT, -1, 318, 59, 20, 10);
-            make(L"EDIT", L"1", edit, ID_BR_STEP, 342, 57, 30, 13);
-            HWND list = make(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
-                             ID_BR_LIST, 7, 76, 406, 124);
-            ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-            SetWindowTheme(list, L"Explorer", nullptr);
-            RECT lr;
-            GetClientRect(list, &lr);
-            const int w = lr.right - lr.left - GetSystemMetrics(SM_CXVSCROLL);
-            LVCOLUMNW col{LVCF_TEXT | LVCF_WIDTH};
-            col.cx = w * 38 / 100;
-            col.pszText = (LPWSTR)L"Nom actuel";
-            ListView_InsertColumn(list, 0, &col);
-            col.pszText = (LPWSTR)L"Nouveau nom";
-            ListView_InsertColumn(list, 1, &col);
-            col.cx = w - 2 * (w * 38 / 100);
-            col.pszText = (LPWSTR)L"État";
-            ListView_InsertColumn(list, 2, &col);
-            make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX | SS_ENDELLIPSIS, ID_BR_INFO, 7, 211, 290, 10);
-            make(L"BUTTON", L"Renommer", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, 309, 208, 50, 14);
-            make(L"BUTTON", L"Annuler", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, 363, 208, 50, 14);
-            BatchUpdate(dlg, *st);
-            // Centré sur la fenêtre, mais jamais hors de l'écran où elle se trouve.
-            RECT dr, ow;
-            MONITORINFO mi{sizeof mi};
-            if (GetWindowRect(dlg, &dr) && GetWindowRect(g_hwnd, &ow) &&
-                GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-                const int dw = dr.right - dr.left, dh = dr.bottom - dr.top;
-                int x = (ow.left + ow.right - dw) / 2, y = (ow.top + ow.bottom - dh) / 2;
-                x = std::clamp(x, (int)mi.rcWork.left, std::max((int)mi.rcWork.left, (int)mi.rcWork.right - dw));
-                y = std::clamp(y, (int)mi.rcWork.top, std::max((int)mi.rcWork.top, (int)mi.rcWork.bottom - dh));
-                SetWindowPos(dlg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-            SetFocus(find);
-            return FALSE;
-        }
-        case WM_COMMAND: {
-            const int id = LOWORD(wp), code = HIWORD(wp);
-            if (id == IDOK) {
-                BatchUpdate(dlg, *st);
-                if (IsWindowEnabled(GetDlgItem(dlg, IDOK))) EndDialog(dlg, IDOK);
-                return TRUE;
-            }
-            if (id == IDCANCEL) {
-                EndDialog(dlg, IDCANCEL);
-                return TRUE;
-            }
-            if ((code == EN_CHANGE && id != ID_BR_INFO) || code == BN_CLICKED || code == CBN_SELCHANGE)
-                BatchUpdate(dlg, *st);
+// Nouveau nom : partie inchangée en textHi, partie modifiée en accentText (préfixe et suffixe communs).
+void BatchDrawDiff(HDC dc, const std::wstring& before, const std::wstring& after, const RECT& r, HFONT font) {
+    size_t pre = 0;
+    while (pre < before.size() && pre < after.size() && before[pre] == after[pre]) ++pre;
+    size_t suf = 0;
+    while (suf < before.size() - pre && suf < after.size() - pre &&
+           before[before.size() - 1 - suf] == after[after.size() - 1 - suf])
+        ++suf;
+    const std::wstring_view v(after);
+    const ThemeColors& t = Theme();
+    const struct {
+        std::wstring_view part;
+        COLORREF color;
+    } segs[] = {{v.substr(0, pre), t.textHi}, {v.substr(pre, after.size() - pre - suf), t.accentText},
+                {v.substr(after.size() - suf), t.textHi}};
+    HGDIOBJ old = SelectObject(dc, font);
+    const int mode = SetBkMode(dc, TRANSPARENT);
+    const COLORREF oc = GetTextColor(dc);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    const int y = (r.top + r.bottom - tm.tmHeight) / 2;
+    int x = r.left;
+    for (const auto& sg : segs) {
+        if (sg.part.empty() || x >= r.right) continue;
+        SetTextColor(dc, sg.color);
+        ExtTextOutW(dc, x, y, ETO_CLIPPED, &r, sg.part.data(), (UINT)sg.part.size(), nullptr);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, sg.part.data(), (int)sg.part.size(), &sz);
+        x += sz.cx;
+    }
+    SetTextColor(dc, oc);
+    SetBkMode(dc, mode);
+    SelectObject(dc, old);
+}
+
+// Aperçu avant → après : avant en textDim, après en textHi (modification en accent), refus en danger.
+LRESULT BatchDraw(const BatchState& st, HWND list, NMLVCUSTOMDRAW* cd) {
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT: return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: break;
+        default: return CDRF_DODEFAULT;
+    }
+    const size_t i = (size_t)cd->nmcd.dwItemSpec;
+    if (i >= st.items.size()) return CDRF_DODEFAULT;
+    const ThemeColors& t = Theme();
+    const UINT dpi = GetDpiForWindow(list);
+    HDC dc = cd->nmcd.hdc;
+    RECT r{};
+    ListView_GetSubItemRect(list, (int)i, cd->iSubItem, cd->iSubItem ? LVIR_BOUNDS : LVIR_LABEL, &r);
+    if (cd->iSubItem == 0) {
+        RECT row{};
+        ListView_GetItemRect(list, (int)i, &row, LVIR_BOUNDS);
+        r.left = row.left;
+    }
+    const bool sel = ListView_GetItemState(list, (int)i, LVIS_SELECTED) != 0;
+    Theme_Fill(dc, r, sel ? (GetFocus() == list ? t.selFill : t.selFillInactive) : t.view);
+    const int pad = MulDiv(8, (int)dpi, 96);
+    const RECT tr{r.left + pad, r.top, r.right - pad, r.bottom};
+    HFONT font = Theme_Font(ThemeFont::Ui, dpi);
+    const std::wstring& before = st.items[i].name;
+    const std::wstring after = i < st.names.size() ? st.names[i] : L"";
+    const bool same = after == before;
+    const bool bad = !same && i < st.problems.size() && !st.problems[i].empty();
+    constexpr UINT kLine = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    switch (cd->iSubItem) {
+        case 0: Theme_Text(dc, before.c_str(), (int)before.size(), tr, t.textDim, font, kLine); break;
+        case 1:
+            if (same || bad) Theme_Text(dc, after.c_str(), (int)after.size(), tr, bad ? t.danger : t.textFaint, font, kLine);
+            else BatchDrawDiff(dc, before, after, tr, font);
             break;
-        }
-        case WM_NOTIFY: {
-            auto* nm = (NMHDR*)lp;
-            if (nm->idFrom == ID_BR_LIST && nm->code == LVN_GETDISPINFOW) {
-                auto* di = (NMLVDISPINFOW*)lp;
-                const size_t i = (size_t)di->item.iItem;
-                if (!(di->item.mask & LVIF_TEXT) || i >= st->items.size()) break;
-                const bool same = i < st->names.size() && st->names[i] == st->items[i].name;
-                switch (di->item.iSubItem) {
-                    case 0: st->dispBuf = st->items[i].name; break;
-                    case 1: st->dispBuf = i < st->names.size() ? st->names[i] : L""; break;
-                    default:
-                        st->dispBuf = same ? L"inchangé" : (i < st->problems.size() && !st->problems[i].empty() ? st->problems[i] : L"✓");
-                        break;
-                }
-                di->item.pszText = st->dispBuf.data();
-                return TRUE;
-            }
+        default: {
+            const std::wstring s = same ? L"inchangé" : bad ? st.problems[i] : L"✓";
+            Theme_Text(dc, s.c_str(), (int)s.size(), tr, same ? t.textFaint : bad ? t.danger : t.ok, font, kLine);
             break;
         }
     }
-    return FALSE;
+    return CDRF_SKIPDEFAULT;
+}
+
+// Fenêtre « Renommer par lot » : champs, options, aperçu ; résumé dans le pied. Renvoie IDOK si validé.
+int BatchDialog(BatchState& st) {
+    struct {
+        HWND lFind, find, lRepl, repl, regex, matchCase, withExt, lPat, pat, lCase, nameCase, help, lCount, start, lStep, step,
+            list;
+    } c{};
+    Dlg dlg;
+    dlg.resizable = true;
+    dlg.minWidth96 = 640;
+    dlg.minHeight96 = 400;
+    dlg.onInit = [&](Dlg& d) {
+        HWND w = d.Hwnd();
+        const ThemeColors& t = Theme();
+        auto label = [&](const wchar_t* s, DWORD align = SS_LEFT) {
+            return Dlg_Label(w, -1, s, t.textDim, ThemeFont::Ui, align | SS_CENTERIMAGE);
+        };
+        c.lFind = label(L"Rechercher :");
+        c.find = Dlg_Edit(w, ID_BR_FIND, L"");
+        c.lRepl = label(L"Remplacer par :");
+        c.repl = Dlg_Edit(w, ID_BR_REPL, L"");
+        c.regex = Dlg_Check(w, ID_BR_REGEX, L"Expression régulière");
+        c.matchCase = Dlg_Check(w, ID_BR_MATCHCASE, L"Respecter la casse");
+        c.withExt = Dlg_Check(w, ID_BR_WITHEXT, L"Inclure l'extension");
+        c.lPat = label(L"Nouveau nom :");
+        c.pat = Dlg_Edit(w, ID_BR_PATTERN, L"{nom}");
+        c.lCase = label(L"Casse :");
+        c.nameCase = Dlg_Combo(w, ID_BR_CASE);
+        for (const wchar_t* s : {L"Inchangée", L"minuscules", L"MAJUSCULES", L"Majuscule À Chaque Mot", L"Majuscule au début"})
+            SendMessageW(c.nameCase, CB_ADDSTRING, 0, (LPARAM)s);
+        SendMessageW(c.nameCase, CB_SETCURSEL, 0, 0);
+        c.help = Dlg_Label(w, ID_BR_HELP, L"{nom}  {n}  {n:3}  {ext}  {date}  {dossier}", t.textFaint, ThemeFont::Code,
+                           SS_LEFT | SS_CENTERIMAGE);
+        c.lCount = label(L"Compteur :");
+        c.start = Dlg_Edit(w, ID_BR_START, L"1", L"", ES_AUTOHSCROLL | ES_NUMBER);
+        c.lStep = label(L"pas", SS_RIGHT);
+        c.step = Dlg_Edit(w, ID_BR_STEP, L"1");
+        c.list = Dlg_List(w, ID_BR_LIST, LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                          LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        LVCOLUMNW col{LVCF_TEXT | LVCF_WIDTH};
+        col.cx = d.S(200);
+        col.pszText = (LPWSTR)L"Nom actuel";
+        ListView_InsertColumn(c.list, 0, &col);
+        col.pszText = (LPWSTR)L"Nouveau nom";
+        ListView_InsertColumn(c.list, 1, &col);
+        col.pszText = (LPWSTR)L"État";
+        ListView_InsertColumn(c.list, 2, &col);
+        d.FooterText(ID_BR_INFO);
+        d.FooterButton(IDOK, L"Renommer", DlgBtn::Primary, true);
+        d.FooterButton(IDCANCEL, L"Annuler");
+        BatchUpdate(w, st);
+        d.initialFocus = c.find;
+    };
+    dlg.onLayout = [&](Dlg& d, const RECT& b) {
+        const int W = b.right - b.left, lw = d.S(118), gap = d.S(20), row = d.S(30), vs = d.S(8);
+        const int colW = (W - gap) / 2, fw = std::max(0, colW - lw);
+        const int x1 = b.left, x2 = b.left + colW + gap;
+        int y = b.top;
+        auto pair = [&](HWND l, HWND f, int x, int w) {
+            Dlg_Place(l, x, y, lw, row);
+            Dlg_Place(f, x + lw, y, w, row);
+        };
+        pair(c.lFind, c.find, x1, fw);
+        pair(c.lRepl, c.repl, x2, fw);
+        y += row + vs;
+        const int cw = std::max(0, (int)(b.right - (x1 + lw)) / 3);
+        Dlg_Place(c.regex, x1 + lw, y, cw, d.S(24));
+        Dlg_Place(c.matchCase, x1 + lw + cw, y, cw, d.S(24));
+        Dlg_Place(c.withExt, x1 + lw + 2 * cw, y, cw, d.S(24));
+        y += d.S(24) + vs;
+        pair(c.lPat, c.pat, x1, fw);
+        pair(c.lCase, c.nameCase, x2, fw);
+        y += row + vs;
+        Dlg_Place(c.help, x1 + lw, y, fw, row);
+        Dlg_Place(c.lCount, x2, y, lw, row);
+        const int nw = d.S(64);
+        Dlg_Place(c.start, x2 + lw, y, nw, row);
+        Dlg_Place(c.lStep, x2 + lw + nw, y, d.S(40), row);
+        Dlg_Place(c.step, x2 + lw + nw + d.S(48), y, nw, row);
+        y += row + d.S(14);
+        Dlg_Place(c.list, b.left, y, W, std::max(0, (int)b.bottom - y));
+        RECT lr{};
+        GetClientRect(c.list, &lr);
+        const int w = lr.right - lr.left - GetSystemMetricsForDpi(SM_CXVSCROLL, d.Dpi());
+        ListView_SetColumnWidth(c.list, 0, w * 38 / 100);
+        ListView_SetColumnWidth(c.list, 1, w * 38 / 100);
+        ListView_SetColumnWidth(c.list, 2, w - 2 * (w * 38 / 100));
+    };
+    dlg.onCommand = [&](Dlg& d, int id, int code, HWND) {
+        if (id == IDOK) {
+            BatchUpdate(d.Hwnd(), st);
+            if (IsWindowEnabled(GetDlgItem(d.Hwnd(), IDOK))) d.End(IDOK);
+            return true;
+        }
+        if (id == IDCANCEL) return false;  // le cadre ferme
+        if ((code == EN_CHANGE && id != ID_BR_INFO) || code == BN_CLICKED || code == CBN_SELCHANGE) BatchUpdate(d.Hwnd(), st);
+        return false;
+    };
+    dlg.onNotify = [&](Dlg&, NMHDR* nm, LRESULT& res) {
+        if (nm->idFrom != ID_BR_LIST) return false;
+        if (nm->code == NM_CUSTOMDRAW) {
+            res = BatchDraw(st, nm->hwndFrom, (NMLVCUSTOMDRAW*)nm);
+            return true;
+        }
+        if (nm->code == LVN_GETDISPINFOW) {  // texte des cellules (accessibilité, info-bulles)
+            auto* di = (NMLVDISPINFOW*)nm;
+            const size_t i = (size_t)di->item.iItem;
+            if (!(di->item.mask & LVIF_TEXT) || i >= st.items.size()) return false;
+            const bool same = i < st.names.size() && st.names[i] == st.items[i].name;
+            switch (di->item.iSubItem) {
+                case 0: st.dispBuf = st.items[i].name; break;
+                case 1: st.dispBuf = i < st.names.size() ? st.names[i] : L""; break;
+                default:
+                    st.dispBuf = same ? L"inchangé" : (i < st.problems.size() && !st.problems[i].empty() ? st.problems[i] : L"✓");
+                    break;
+            }
+            di->item.pszText = st.dispBuf.data();
+            res = TRUE;
+            return true;
+        }
+        return false;
+    };
+    return dlg.Run(g_hwnd, L"Renommer par lot", 760, 480);
 }
 
 // Renommage par lot : éléments sélectionnés (sinon tout le dossier), dans l'ordre affiché.
@@ -6445,23 +6531,7 @@ void BatchRename() {
     for (int k = 0; k < (int)g_view.data->entries.size(); ++k)
         if (!picked.count(k)) st.others.emplace_back(NameOf(k));
     st.folderName = LeafOf(g_path);
-    std::vector<WORD> t(sizeof(DLGTEMPLATE) / sizeof(WORD), 0);
-    auto* d = (DLGTEMPLATE*)t.data();
-    d->style = DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    d->cx = 420;
-    d->cy = 229;
-    t.push_back(0);
-    t.push_back(0);
-    for (const wchar_t* s = L"Renommer par lot";; ++s) {
-        t.push_back(*s);
-        if (!*s) break;
-    }
-    t.push_back(9);
-    for (const wchar_t* s = L"Segoe UI";; ++s) {
-        t.push_back(*s);
-        if (!*s) break;
-    }
-    if (DialogBoxIndirectParamW(g_inst, (DLGTEMPLATE*)t.data(), g_hwnd, BatchProc, (LPARAM)&st) != IDOK) return;
+    if (BatchDialog(st) != IDOK) return;
     FileOp op;
     op.kind = FileOpKind::Rename;
     op.folder = g_path;
@@ -6645,33 +6715,24 @@ void OnIndexDone(DWORD code, bool install) {
                   : L"Recherche instantanée désactivée : service retiré.");
 }
 
-HRESULT CALLBACK IndexAskCallback(HWND h, UINT n, WPARAM, LPARAM, LONG_PTR) {
-    if (n == TDN_CREATED) SendMessageW(h, TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE, 100, TRUE);  // bouclier
-    return S_OK;
-}
-
 // Une seule fois : proposer d'activer la recherche instantanée.
 void AskIndex() {
     if (IndexAsked() || Index_ServiceInstalled()) return;
     SetIndexAsked();
-    TASKDIALOG_BUTTON buttons[] = {
-        {100, L"Activer la recherche instantanée\nWindows demandera une autorisation administrateur, une seule fois."},
-        {101, L"Plus tard\nActivable à tout moment depuis le menu de la fenêtre (Alt+Espace)."}};
-    TASKDIALOGCONFIG c{sizeof c};
-    c.hwndParent = g_hwnd;
-    c.dwFlags = TDF_USE_COMMAND_LINKS | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
-    c.pszWindowTitle = L"FastExplorer";
-    c.pszMainInstruction = L"Trouver n'importe quel fichier en un instant ?";
-    c.pszContent =
+    DlgAsk ask;
+    ask.title = L"FastExplorer";
+    ask.icon = DlgIcon::Info;
+    ask.instruction = L"Trouver n'importe quel fichier en un instant ?";
+    ask.text =
         L"FastExplorer peut tenir à jour la liste des fichiers de vos disques, comme Everything : la recherche devient "
         L"instantanée, dans un dossier comme dans tout le PC.\n\nUn petit service Windows est installé. Il lit seulement "
         L"la liste des fichiers, ne modifie rien et ne répond qu'à votre compte.";
-    c.pButtons = buttons;
-    c.cButtons = 2;
-    c.nDefaultButton = 100;
-    c.pfCallback = IndexAskCallback;
-    int pressed = 0;
-    if (SUCCEEDED(TaskDialogIndirect(&c, &pressed, nullptr, nullptr)) && pressed == 100) RunIndexSetup(true);
+    ask.buttons = {{100, L"Activer la recherche instantanée\nWindows demandera une autorisation administrateur, une seule fois.",
+                    DlgBtn::Link, true},  // bouclier : élévation
+                   {101, L"Plus tard\nActivable à tout moment depuis le menu de la fenêtre (Alt+Espace).", DlgBtn::Link}};
+    ask.defaultId = 100;
+    ask.width96 = 520;
+    if (Dlg_Ask(g_hwnd, ask) == 100) RunIndexSetup(true);
 }
 
 // ───────────────────────────── Fenêtre ─────────────────────────────

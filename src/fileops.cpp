@@ -2,6 +2,8 @@
 
 #include "archive.h"
 
+#include "dlg.h"
+
 #include "fastcopy.h"
 #include "paths.h"
 #include "shellmenu.h"
@@ -460,24 +462,15 @@ bool ConfirmPropertyLoss(const FileOp& op, HWND owner, const std::vector<std::ws
     if (!(flags & FILE_NAMED_STREAMS))
         content += L"\n• propriétés enregistrées dans des flux NTFS (résumé, étiquettes, miniatures…)";
     if (encrypted) content += L"\n• chiffrement : ces fichiers seront copiés en clair";
-    TASKDIALOG_BUTTON buttons[] = {{IDYES, L"Copier sans ces propriétés"}, {IDCANCEL, L"Annuler"}};
-    TASKDIALOGCONFIG c{sizeof c};
-    c.hwndParent = owner;
-    c.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
-    c.pszWindowTitle = op.kind == FileOpKind::Move ? L"Déplacer" : L"Copier";
-    c.pszMainIcon = TD_WARNING_ICON;
-    c.pszMainInstruction = L"Copier sans les propriétés ?";
-    c.pszContent = content.c_str();
-    c.cButtons = 2;
-    c.pButtons = buttons;
-    c.nDefaultButton = IDYES;
-    int pressed = IDCANCEL;
-    // Résolu à l'exécution : TaskDialogIndirect n'existe que dans comctl32 v6 (chargé par l'application).
-    using Fn = HRESULT(WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
-    HMODULE cc = GetModuleHandleW(L"comctl32.dll");
-    auto fn = cc ? (Fn)(void*)GetProcAddress(cc, "TaskDialogIndirect") : nullptr;
-    if (!fn) return true;
-    return SUCCEEDED(fn(&c, &pressed, nullptr, nullptr)) && pressed == IDYES;
+    // Sur le thread de l'opération : le dialogue a sa propre boucle de messages.
+    DlgAsk ask;
+    ask.title = op.kind == FileOpKind::Move ? L"Déplacer" : L"Copier";
+    ask.icon = DlgIcon::Warning;
+    ask.instruction = L"Copier sans les propriétés ?";
+    ask.text = content;
+    ask.buttons = {{IDYES, L"Copier sans ces propriétés", DlgBtn::Primary}, {IDCANCEL, L"Annuler"}};
+    ask.defaultId = IDYES;
+    return Dlg_Ask(owner, ask) == IDYES;
 }
 
 HRESULT ExtractOp(const FileOp& op, FileOpResult& r, Job* job) {
@@ -926,7 +919,14 @@ bool ConfirmDelete(HWND owner, const std::vector<std::wstring>& names, bool perm
     const std::wstring text = permanent ? L"Voulez-vous vraiment supprimer définitivement " + what + L" ?"
                                         : L"Voulez-vous vraiment déplacer " + what + L" vers la Corbeille ?";
     const wchar_t* title = names.size() == 1 ? L"Supprimer le fichier" : L"Supprimer plusieurs éléments";
-    return MessageBoxW(owner, text.c_str(), title, MB_YESNO | (permanent ? MB_ICONWARNING : MB_ICONQUESTION)) == IDYES;
+    DlgAsk ask;
+    ask.title = title;
+    ask.icon = permanent ? DlgIcon::Danger : DlgIcon::Info;  // suppression définitive : variante danger
+    ask.instruction = text;
+    ask.buttons = {{IDYES, L"Oui", permanent ? DlgBtn::Danger : DlgBtn::Primary}, {IDNO, L"Non"}};
+    ask.defaultId = IDYES;
+    ask.cancelId = IDNO;
+    return Dlg_Ask(owner, ask) == IDYES;
 }
 
 bool FileOps_IsFailure(const FileOpResult& r) {
