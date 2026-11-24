@@ -1506,8 +1506,8 @@ int EntryOfRow(const View& v, int row) {
 
 // État de la ligne en cours : posé à CDDS_ITEMPREPAINT, relu pour chacune de ses cellules.
 struct RowPaint {
-    bool sel = false, focused = false, cut = false, hidden = false;
-    int idx = -1;
+    bool sel = false, focused = false, cut = false, hidden = false, hot = false;
+    int idx = -1, row = -1;
 };
 RowPaint g_row;
 bool g_listFocused[2];  // la liste a le focus clavier (lu à CDDS_PREPAINT)
@@ -1636,17 +1636,127 @@ void DrawEmptyState(HDC dc, const ListCtx& c) {
                DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
 }
 
+// Texte d'une cellule secondaire (vue Détails), avec l'alignement de sa colonne.
+bool DrawSubItemText(NMLVCUSTOMDRAW* cd, const ListCtx& c) {
+    const int row = (int)cd->nmcd.dwItemSpec, sub = cd->iSubItem;
+    RECT r;
+    if (!ListView_GetSubItemRect(c.lv, row, sub, LVIR_LABEL, &r)) return false;
+    wchar_t text[512];
+    text[0] = 0;
+    ListView_GetItemText(c.lv, row, sub, text, _countof(text));
+    LVCOLUMNW col{};
+    col.mask = LVCF_FMT;
+    ListView_GetColumn(c.lv, sub, &col);
+    const UINT align = (col.fmt & LVCFMT_JUSTIFYMASK) == LVCFMT_RIGHT    ? DT_RIGHT
+                       : (col.fmt & LVCFMT_JUSTIFYMASK) == LVCFMT_CENTER ? DT_CENTER
+                                                                         : DT_LEFT;
+    r.left += S(6);
+    r.right -= S(6);
+    if (r.right <= r.left) return true;
+    Theme_Text(cd->nmcd.hdc, text, -1, r, CellColor(c, sub), (HFONT)SendMessageW(c.lv, WM_GETFONT, 0, 0),
+               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align);
+    return true;
+}
+
+// Fond d'une ligne de la liste (toute la largeur visible en Détails, marges de ~8 px autour du texte).
+bool RowBackRect(const ListCtx& c, int row, RECT& r) {
+    if (!ListView_GetItemRect(c.lv, row, &r, LVIR_BOUNDS)) return false;
+    if (c.mode == VM_DETAILS) {
+        RECT client;
+        GetClientRect(c.lv, &client);
+        r.left = std::max(r.left, client.left) + S(4);
+        r.right = std::min(r.right, client.right) - S(4);
+        r.bottom -= S(1);
+    }
+    return r.right > r.left;
+}
+
+void PaintRowBack(HDC dc, const ListCtx& c, int row, bool sel, bool focused, bool hot) {
+    RECT r;
+    if (!RowBackRect(c, row, r)) return;
+    const int radius = S(c.mode >= VM_ICONS ? ThemeMetrics::kRadiusTile : ThemeMetrics::kRadiusRow);
+    const bool drop = c.active && row == g_dropRow;
+    DrawRowBack(dc, r, sel, focused, hot, drop, radius);
+}
+
+// Fond d'une ligne limité à la bande `strip`, loin des coins : aplats GDI, sans découpe (le DC d'une
+// ligne redessinée seule est un tampon décalé où la découpe ne tient pas). Couleurs de DrawRowBack.
+void StripRowBack(HDC dc, const ListCtx& c, int row, const RECT& strip, bool sel, bool focused, bool hot) {
+    const ThemeColors& t = Theme();
+    const bool drop = c.active && row == g_dropRow;
+    COLORREF fill, edge = CLR_INVALID;
+    if (drop || (sel && focused)) fill = t.selFill, edge = t.selEdge;
+    else if (sel) fill = t.selFillInactive;
+    else if (hot) fill = t.hover;
+    else return;
+    RECT r, x;
+    if (!RowBackRect(c, row, r) || !IntersectRect(&x, &r, &strip)) return;
+    if (hot && edge == CLR_INVALID && !sel) {
+        // Survol : le thème peint son propre fond par-dessus le nôtre ; on reprend sa couleur
+        // juste à gauche de la bande (marge de la cellule, jamais de texte).
+        const COLORREF px = GetPixel(dc, x.left - 1, (r.top + r.bottom) / 2);
+        if (px != CLR_INVALID) fill = px;
+    }
+    Theme_Fill(dc, x, fill);
+    if (edge != CLR_INVALID) {
+        const int w = std::max(1, S(1));
+        if (x.top == r.top) Theme_Fill(dc, {x.left, x.top, x.right, x.top + w}, edge);
+        if (x.bottom == r.bottom) Theme_Fill(dc, {x.left, x.bottom - w, x.right, x.bottom}, edge);
+    }
+}
+
+// Vue Détails : la ListView trace un trait vertical au bord de chaque colonne, sur toute la hauteur,
+// après le dessin des lignes. On repeint une bande de 3 px à chaque bord, dans `area` : fond, puis
+// fond des lignes [first, last). Appelé pour toute la liste (CDDS_POSTPAINT) et pour chaque ligne
+// (CDDS_ITEMPOSTPAINT : les lignes redessinées seules, survol ou focus, n'ont pas de POSTPAINT
+// global). Coût : quelques rectangles, aucune lecture disque.
+void HideColumnLines(HDC dc, const ListCtx& c, RECT area, int first, int last) {
+    HWND hdr = ListView_GetHeader(c.lv);
+    if (!hdr) return;
+    RECT hr;
+    GetWindowRect(hdr, &hr);
+    MapWindowPoints(HWND_DESKTOP, c.lv, (POINT*)&hr, 2);
+    area.top = std::max(area.top, hr.bottom);
+    if (area.bottom <= area.top) return;
+    const View& v = *c.v;
+    const int hot = ListView_GetHotItem(c.lv);
+    const bool focused = g_listFocused[ListSide(c.lv)];
+    for (int i = 0, n = Header_GetItemCount(hdr); i < n; ++i) {
+        RECT ir;
+        if (!Header_GetItemRect(hdr, i, &ir)) continue;
+        const int x = ir.right + hr.left;
+        if (x < area.left || x > area.right) continue;
+        const RECT strip{x - 2, area.top, x + 1, area.bottom};
+        Theme_Fill(dc, strip, Theme().view);
+        for (int row = first; row < last; ++row) {
+            if (GroupOfRow(v, row) >= 0) continue;  // en-tête de groupe : pas de trait (dessin complet)
+            // Ligne en cours de dessin : l'état lu à son ITEMPREPAINT (le survol a pu changer depuis).
+            const bool cur = row == g_row.row;
+            StripRowBack(dc, c, row, strip,
+                         cur ? g_row.sel : ListView_GetItemState(c.lv, row, LVIS_SELECTED) != 0, focused,
+                         cur ? g_row.hot : hot == row);
+        }
+    }
+}
+
 LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd) {
-    if (GetEnvironmentVariableW(L"FE_A", nullptr, 0)) return CDRF_DODEFAULT;
     const ListCtx c = CtxOf(cd->nmcd.hdr.hwndFrom);
     const View& v = *c.v;
     HDC dc = cd->nmcd.hdc;
     switch (cd->nmcd.dwDrawStage) {
         case CDDS_PREPAINT:
             g_listFocused[ListSide(c.lv)] = GetFocus() == c.lv;
-            return CDRF_NOTIFYITEMDRAW | (v.data && v.order.empty() ? CDRF_NOTIFYPOSTPAINT : 0);
+            return CDRF_NOTIFYITEMDRAW |
+                   ((v.data && v.order.empty()) || c.mode == VM_DETAILS ? CDRF_NOTIFYPOSTPAINT : 0);
         case CDDS_POSTPAINT:
-            DrawEmptyState(dc, c);
+            if (c.mode == VM_DETAILS) {
+                RECT client;
+                GetClientRect(c.lv, &client);
+                const int top = ListView_GetTopIndex(c.lv);
+                HideColumnLines(dc, c, client, top,
+                                std::min(ListView_GetItemCount(c.lv), top + ListView_GetCountPerPage(c.lv) + 2));
+            }
+            if (v.data && v.order.empty()) DrawEmptyState(dc, c);
             return CDRF_DODEFAULT;
         case CDDS_ITEMPREPAINT: {
             const int row = (int)cd->nmcd.dwItemSpec;
@@ -1659,38 +1769,38 @@ LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd) {
             // État lu dans la liste (uItemState d'une liste virtuelle n'est pas fiable ici).
             g_row.sel = ListView_GetItemState(c.lv, row, LVIS_SELECTED) != 0;
             const bool hot = ListView_GetHotItem(c.lv) == row;
+            g_row.row = row;
+            g_row.hot = hot;
             g_row.focused = g_listFocused[ListSide(c.lv)];
             g_row.cut = idx >= 0 && (size_t)idx < v.cut.size() && v.cut[idx];
             g_row.hidden = idx >= 0 && !v.data->isRoot() && (v.data->entries[idx].attr & FILE_ATTRIBUTE_HIDDEN);
-            const bool drop = c.active && row == g_dropRow;
             const bool details = c.mode == VM_DETAILS;
-            RECT r;
-            if (ListView_GetItemRect(c.lv, row, &r, LVIR_BOUNDS)) {
-                if (details) {  // toute la largeur visible, marges de ~8 px autour du texte
-                    RECT client;
-                    GetClientRect(c.lv, &client);
-                    r.left = std::max(r.left, client.left) + S(4);
-                    r.right = std::min(r.right, client.right) - S(4);
-                    r.bottom -= S(1);
-                }
-                const int radius = S(c.mode >= VM_ICONS ? ThemeMetrics::kRadiusTile : ThemeMetrics::kRadiusRow);
-                if (r.right > r.left) DrawRowBack(dc, r, g_row.sel, g_row.focused, hot, drop, radius);
-            }
+            PaintRowBack(dc, c, row, g_row.sel, g_row.focused, hot);
             // Le ListView ne peint plus ni sélection, ni survol, ni rectangle de focus : le fond ci-dessus suffit.
             cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_HOT | CDIS_FOCUS);
             cd->clrTextBk = CLR_NONE;
             cd->clrText = CellColor(c, 0);
             if (!details) return CDRF_NEWFONT;
-            const bool meters = c.active && v.data && v.data->isRoot();
-            return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | (meters ? CDRF_NOTIFYPOSTPAINT : 0);
+            return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
         }
         case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
             cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_HOT | CDIS_FOCUS);
             cd->clrTextBk = CLR_NONE;
             cd->clrText = CellColor(c, cd->iSubItem);
+            // Colonnes secondaires : texte dessiné par nous. Le dessin par défaut du thème sombre
+            // trace un trait vertical (LVP_COLUMNDETAIL) au bord de chaque cellule.
+            if (cd->iSubItem > 0 && DrawSubItemText(cd, c)) return CDRF_SKIPDEFAULT;
             return CDRF_NEWFONT;
         case CDDS_ITEMPOSTPAINT: {  // Ce PC : jauge d'occupation dans la colonne « Utilisation »
             const int row = (int)cd->nmcd.dwItemSpec;
+            if (RECT rr; ListView_GetItemRect(c.lv, row, &rr, LVIR_BOUNDS)) {
+                RECT client;
+                GetClientRect(c.lv, &client);
+                rr.left = client.left;
+                rr.right = client.right;
+                HideColumnLines(dc, c, rr, row, row + 1);
+            }
+            if (!(c.active && v.data && v.data->isRoot())) break;
             const DriveInfo* di = DriveOfEntry(EntryAt(row));
             const int col = ColIndex(COL_DATE);
             RECT r;
@@ -1718,7 +1828,6 @@ void DrawChevron(HDC dc, int cx, int cy, bool up, COLORREF c) {
 }
 
 LRESULT HeaderCustomDraw(NMCUSTOMDRAW* cd) {
-    if (GetEnvironmentVariableW(L"FE_C", nullptr, 0)) return CDRF_DODEFAULT;
     HWND hdr = cd->hdr.hwndFrom;
     HDC dc = cd->hdc;
     const ThemeColors& t = Theme();
@@ -1822,7 +1931,6 @@ LRESULT CALLBACK ListSubclass(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
 // Fond statusbar, filet haut, police Small ; contenu en textDim, sélection en text,
 // temps de lecture / tri en textFaint (aligné à droite).
 void PaintStatus(HWND sb, HDC dc) {
-    if (GetEnvironmentVariableW(L"FE_D", nullptr, 0)) return;
     const ThemeColors& t = Theme();
     RECT rc;
     GetClientRect(sb, &rc);
@@ -7511,7 +7619,7 @@ void CreateChildren(HWND hwnd) {
     g_searchBox = CreateWindowExW(0, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0,
                                   0, 0, hwnd, (HMENU)ID_SEARCH, g_inst, nullptr);
     Theme_ApplyControl(g_searchBox, ThemeCtl::Edit);
-    Edit_SetCueBannerTextFocused(g_searchBox, L"Filtrer, Entrée : rechercher", TRUE);  // pastille « Ctrl F » à droite
+    Edit_SetCueBannerTextFocused(g_searchBox, L"Filtrer ou chercher", TRUE);  // pastille « Ctrl F » à droite
     AttachSearchHistory();
 
     for (int k = 0; k < 2; ++k) {  // la seconde ne sert qu'en double panneau

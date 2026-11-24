@@ -570,8 +570,40 @@ std::wstring SizeText(uint64_t bytes) {
     return b;
 }
 
+// Icône monochrome d'un nœud : lieux connus, dossiers usuels, lecteurs, dossiers.
+Glyph GlyphOf(HTREEITEM h, const Node* n) {
+    if (h == g_home) return Glyph::Home;
+    if (h == g_gallery) return Glyph::Gallery;
+    if (h == g_net) return Glyph::Network;
+    if (h == g_linux) return Glyph::Linux;
+    if (h == g_bin) return Glyph::Trash;
+    if (!n) return Glyph::Folder;
+    if (n->kind == Kind::Drive) return Glyph::Drive;
+    // Dossiers usuels de l'utilisateur, résolus une fois (registre, sans accès disque).
+    struct Known {
+        std::wstring path;
+        Glyph g;
+    };
+    static const std::vector<Known> known = [] {
+        std::vector<Known> v;
+        const std::pair<const KNOWNFOLDERID*, Glyph> ids[] = {
+            {&FOLDERID_Desktop, Glyph::Desktop},   {&FOLDERID_Downloads, Glyph::Download},
+            {&FOLDERID_Documents, Glyph::Documents}, {&FOLDERID_Pictures, Glyph::Image},
+            {&FOLDERID_Music, Glyph::Music},       {&FOLDERID_Videos, Glyph::Video},
+            {&FOLDERID_Profile, Glyph::Home}};
+        for (const auto& [id, g] : ids) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(*id, KF_FLAG_DONT_VERIFY, nullptr, &p)) && p) v.push_back({p, g});
+            CoTaskMemFree(p);
+        }
+        return v;
+    }();
+    for (const Known& k : known)
+        if (_wcsicmp(k.path.c_str(), n->path.c_str()) == 0) return k.g;
+    return n->kind == Kind::Pinned ? Glyph::Bookmark : Glyph::Folder;
+}
+
 LRESULT TreeCustomDraw(NMTVCUSTOMDRAW* cd) {
-    if (GetEnvironmentVariableW(L"FE_B", nullptr, 0)) return CDRF_DODEFAULT;
     switch (cd->nmcd.dwDrawStage) {
         case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
         case CDDS_ITEMPREPAINT: break;
@@ -631,10 +663,11 @@ LRESULT TreeCustomDraw(NMTVCUSTOMDRAW* cd) {
                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         return CDRF_SKIPDEFAULT;
     }
-    if (HIMAGELIST il = TreeView_GetImageList(g_tree, TVSIL_NORMAL); il && it.iImage >= 0) {
-        int cx = 16, cy = 16;
-        ImageList_GetIconSize(il, &cx, &cy);
-        ImageList_Draw(il, it.iImage, dc, tr.left - cx - Px(3), row.top + (line - cy) / 2, ILD_TRANSPARENT);
+    {  // icône monochrome à la place de l'icône en couleur du Shell (même emplacement)
+        int cx = Px(16), cy = cx;
+        if (HIMAGELIST il = TreeView_GetImageList(g_tree, TVSIL_NORMAL)) ImageList_GetIconSize(il, &cx, &cy);
+        const RECT ir{tr.left - cx - Px(3), row.top + (line - cy) / 2, tr.left - Px(3), row.top + (line - cy) / 2 + cy};
+        Glyph_Draw(dc, GlyphOf(h, n), ir, sel ? t.accentText : t.textMid, Px(15));
     }
     first.left = tr.left + Px(2);
     Theme_Text(dc, text, -1, first, sel ? t.textHi : t.text, Theme_Font(ThemeFont::Ui, dpi),

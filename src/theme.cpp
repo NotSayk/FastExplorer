@@ -285,8 +285,14 @@ void Theme_ApplyControl(HWND ctl, ThemeCtl kind) {
 
 void Theme_ApplyListView(HWND lv, COLORREF bk) {
     if (!lv) return;
-    Theme_ApplyControl(lv);
-    if (HWND hdr = (HWND)SendMessageW(lv, 0x101F /*LVM_GETHEADER*/, 0, 0)) Theme_ApplyControl(hdr, ThemeCtl::Explorer);
+    // Liste en « Explorer » sombre (barres de défilement sombres), en-tête en « ItemsView ».
+    // Les traits verticaux que la liste trace entre les colonnes sont recouverts au dessin (ui.cpp).
+    if (g_allowDarkForWindow) g_allowDarkForWindow(lv, true);
+    SetWindowTheme(lv, L"DarkMode_Explorer", nullptr);
+    if (HWND hdr = (HWND)SendMessageW(lv, 0x101F /*LVM_GETHEADER*/, 0, 0)) {
+        if (g_allowDarkForWindow) g_allowDarkForWindow(hdr, true);
+        SetWindowTheme(hdr, L"DarkMode_ItemsView", nullptr);
+    }
     SendMessageW(lv, 0x1001 /*LVM_SETBKCOLOR*/, 0, (LPARAM)bk);
     SendMessageW(lv, 0x1026 /*LVM_SETTEXTBKCOLOR*/, 0, (LPARAM)bk);
     SendMessageW(lv, 0x1024 /*LVM_SETTEXTCOLOR*/, 0, (LPARAM)Theme().text);
