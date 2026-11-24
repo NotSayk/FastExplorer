@@ -52,6 +52,9 @@ struct ThemeColors {
     COLORREF synComment, synKeyword, synString, synPreproc, synType, synNumber;
     // Boutons de la barre de titre
     COLORREF capMin, capMax, capClose, capCloseHover;
+    // Jauges d'espace des lecteurs (liste Ce PC, volet de navigation)
+    COLORREF meterTrack;    // fond de la jauge (blanc ~8 % sur view)
+    COLORREF meterFill;     // #6084D2 : occupation (danger au-delà de 90 %)
 };
 
 const ThemeColors& Theme();

@@ -76,6 +76,9 @@ ThemeColors Build() {
     t.capMax = Hex(0x4A5370);
     t.capClose = Hex(0x3E6FD9);
     t.capCloseHover = Hex(0xDA4453);
+
+    t.meterTrack = Theme_Blend(kWhite, t.view, 20);
+    t.meterFill = Hex(0x6084D2);
     return t;
 }
 

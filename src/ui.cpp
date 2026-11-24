@@ -13,6 +13,7 @@
 #include "foldersize.h"
 #include "defexp.h"
 #include "git.h"
+#include "glyphs.h"
 #include "groups.h"
 #include "hashes.h"
 #include "icons.h"
@@ -795,7 +796,7 @@ HIMAGELIST g_rowSrc = nullptr;         // liste système d'où viennent ses icô
 std::unordered_map<int, int> g_rowSys;  // icône système → case
 uint32_t g_rowOverlays = 0;
 
-bool RowMode() { return !g_compact && g_viewMode <= VM_SMALL && g_rowList; }
+bool RowMode() { return g_viewMode <= VM_SMALL && g_rowList; }
 
 int RowSlot(int sys) {
     if (auto it = g_rowSys.find(sys); it != g_rowSys.end()) return it->second;
@@ -880,14 +881,15 @@ void ApplyTileInfo() {
     ListView_SetTileViewInfo(g_list, &ti);
 }
 
-// Hauteur des lignes (détails, liste, petites icônes) : liste système en mode
-// compact, sinon g_rowList (cases plus hautes que les icônes).
+// Hauteur des lignes (détails, liste, petites icônes) : g_rowList (cases plus hautes
+// que les icônes), à la hauteur du thème (compacte ou non).
 void ApplyRowSpacing() {
     HIMAGELIST want = g_smallPick;
-    if (!g_compact && g_viewMode <= VM_SMALL && g_smallPick) {
+    if (g_viewMode <= VM_SMALL && g_smallPick) {
         int cx = 16, cy = 16;
         ImageList_GetIconSize(g_smallPick, &cx, &cy);
-        const int h = std::max(cy, g_fontH) + S(14);
+        // Thème : lignes de 28 px (compact : 22 px) à 96 ppp ; le ListView ajoute 1 px à l'image.
+        const int h = std::max({cy, g_fontH, S(g_compact ? ThemeMetrics::kRowHeightCompact : ThemeMetrics::kRowHeight) - 1});
         if (!g_rowList || g_rowW != cx || g_rowH != h || g_rowSrc != g_smallPick) {
             if (g_rowList) {
                 for (HWND lv : g_lists) ListView_SetImageList(lv, g_smallPick, LVSIL_SMALL);  // l'inactive aussi
@@ -1463,104 +1465,425 @@ void UpdateColumnsForView() {
     if (ColumnsKey(want) != ColumnsKey(CurrentColumns())) ApplyColumns(want);
 }
 
-// Ce PC : jauge d'occupation de chaque lecteur (rouge au-delà de 90 %, comme l'Explorateur).
-HFONT g_groupFont = nullptr, g_groupFontOf = nullptr;  // police des en-têtes de groupes (et celle dont elle dérive)
+// ───────────────────────────── Dessin de la liste (thème Mystical Blue) ─────────────────────────────
+//
+// Coût constant et minime par ligne : le fond (arrondi, GDI+) n'est peint que pour les lignes
+// sélectionnées, survolées ou cibles de dépôt ; les autres gardent le fond effacé par le ListView.
+// Le texte et les icônes restent dessinés par le ListView, avec la couleur posée ici
+// (une notification par cellule, sans dessin).
 
-void DrawGroupHeader(NMLVCUSTOMDRAW* cd, int g) {
-    const GroupInfo& gi = g_view.groups[(size_t)g];
-    const int row = (int)cd->nmcd.dwItemSpec;
-    HDC dc = cd->nmcd.hdc;
-    RECT r;
-    if (!ListView_GetItemRect(g_list, row, &r, LVIR_BOUNDS)) return;
-    RECT client;
-    GetClientRect(g_list, &client);
-    r.left = client.left;
-    r.right = std::max(r.right, client.right);
-    const COLORREF bk = ListView_GetBkColor(g_list);
-    HBRUSH b = CreateSolidBrush(bk == CLR_NONE ? GetSysColor(COLOR_WINDOW) : bk);
-    FillRect(dc, &r, b);
-    DeleteObject(b);
-    const bool focused = (ListView_GetItemState(g_list, row, LVIS_FOCUSED) & LVIS_FOCUSED) && GetFocus() == g_list;
-    if (focused) {
-        RECT f = r;
-        InflateRect(&f, -S(1), -S(1));
-        DrawFocusRect(dc, &f);
-    }
-    HFONT base = (HFONT)SendMessageW(g_list, WM_GETFONT, 0, 0);
-    if (g_groupFontOf != base || !g_groupFont) {
-        if (g_groupFont) DeleteObject(g_groupFont);
-        LOGFONTW lf{};
-        GetObjectW(base ? base : GetStockObject(DEFAULT_GUI_FONT), sizeof lf, &lf);
-        lf.lfWeight = FW_SEMIBOLD;
-        g_groupFont = CreateFontIndirectW(&lf);
-        g_groupFontOf = base;
-    }
-    HGDIOBJ old = SelectObject(dc, g_groupFont);
-    SetBkMode(dc, TRANSPARENT);
-    const COLORREF accent = RGB(0, 84, 153);
-    SetTextColor(dc, accent);
-    const std::wstring text = std::wstring(gi.collapsed ? L"›  " : L"⌄  ") + gi.label + L"  (" + std::to_wstring(gi.count) + L")";
-    RECT tr = r;
-    tr.left += S(8);
-    DrawTextW(dc, text.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CALCRECT);
-    tr.top = r.top;
-    tr.bottom = r.bottom;
-    DrawTextW(dc, text.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-    SelectObject(dc, old);
-    // Trait jusqu'au bord, comme l'Explorateur.
-    RECT line{tr.right + S(10), (r.top + r.bottom) / 2, r.right - S(8), 0};
-    line.bottom = line.top + std::max(1, S(1));
-    if (line.right > line.left) {
-        HBRUSH lb = CreateSolidBrush(RGB(204, 220, 236));
-        FillRect(dc, &line, lb);
-        DeleteObject(lb);
-    }
+wchar_t GitCodeOf(int idx);
+
+// Liste à dessiner : celle du panneau actif (g_view) ou l'image gardée du panneau inactif.
+struct ListCtx {
+    HWND lv;
+    const View* v;
+    const std::vector<ColSpec>* cols;
+    int mode;
+    bool active;
+};
+
+ListCtx CtxOf(HWND lv) {
+    if (lv == g_list) return {lv, &g_view, &g_cols, g_viewMode, true};
+    return {lv, &g_passive.view, &g_passive.cols, g_passive.mode, false};
 }
 
-LRESULT OnListCustomDraw(NMLVCUSTOMDRAW* cd) {
-    if (HasView() && !g_view.groups.empty()) {
-        switch (cd->nmcd.dwDrawStage) {
-            case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
-            case CDDS_ITEMPREPAINT:
-                if (const int g = GroupAt((int)cd->nmcd.dwItemSpec); g >= 0) {
-                    DrawGroupHeader(cd, g);
-                    return CDRF_SKIPDEFAULT;
-                }
-                return CDRF_DODEFAULT;
-        }
-        return CDRF_DODEFAULT;
+int GroupOfRow(const View& v, int row) {
+    if (!v.data || row < 0 || row >= (int)v.order.size() || !IsGroupRow(v.order[row])) return -1;
+    const int g = (int)(v.order[row] & ~kGroupRow);
+    return g < (int)v.groups.size() ? g : -1;
+}
+
+int EntryOfRow(const View& v, int row) {
+    if (!v.data || row < 0 || row >= (int)v.order.size() || IsGroupRow(v.order[row])) return -1;
+    return (int)v.order[row];
+}
+
+// État de la ligne en cours : posé à CDDS_ITEMPREPAINT, relu pour chacune de ses cellules.
+struct RowPaint {
+    bool sel = false, focused = false, cut = false, hidden = false;
+    int idx = -1;
+};
+RowPaint g_row;
+bool g_listFocused[2];  // la liste a le focus clavier (lu à CDDS_PREPAINT)
+
+int ListSide(HWND lv) { return lv == g_lists[1] ? 1 : 0; }
+
+// Fond d'une ligne (ou d'une case en mode icônes) selon son état.
+void DrawRowBack(HDC dc, const RECT& r, bool sel, bool focused, bool hot, bool drop, int radius) {
+    const ThemeColors& t = Theme();
+    if (drop || (sel && focused)) Theme_FillRound(dc, r, radius, t.selFill, t.selEdge);
+    else if (sel) Theme_FillRound(dc, r, radius, t.selFillInactive);
+    else if (hot) Theme_FillRound(dc, r, radius, t.hover);
+}
+
+void DrawGroupHeader(HDC dc, const ListCtx& c, const GroupInfo& gi, int row) {
+    RECT r;
+    if (!ListView_GetItemRect(c.lv, row, &r, LVIR_BOUNDS)) return;
+    RECT client;
+    GetClientRect(c.lv, &client);
+    r.left = client.left;
+    r.right = std::max(r.right, client.right);
+    const ThemeColors& t = Theme();
+    Theme_Fill(dc, r, t.view);
+    // Focus clavier sur l'en-tête : contour de sélection, plus de rectangle pointillé.
+    if (g_listFocused[ListSide(c.lv)] && (ListView_GetItemState(c.lv, row, LVIS_FOCUSED) & LVIS_FOCUSED)) {
+        RECT f{r.left + S(4), r.top, r.right - S(4), r.bottom - S(1)};
+        Theme_FillRound(dc, f, S(ThemeMetrics::kRadiusRow), t.selFillInactive, t.selEdge);
     }
-    if (!HasView() || !g_view.data->isRoot() || g_viewMode != VM_DETAILS) return CDRF_DODEFAULT;
+    const RECT chev{r.left + S(10), r.top, r.left + S(22), r.bottom};
+    Glyph_Draw(dc, gi.collapsed ? Glyph::ChevronRight : Glyph::ChevronDown, chev, t.accentHi, S(12));
+    HFONT f = Theme_Font(ThemeFont::Small, g_dpi);
+    HGDIOBJ old = SelectObject(dc, f);
+    SIZE ls{}, cs{};
+    const std::wstring count = std::to_wstring(gi.count);
+    GetTextExtentPoint32W(dc, gi.label.c_str(), (int)gi.label.size(), &ls);
+    GetTextExtentPoint32W(dc, count.c_str(), (int)count.size(), &cs);
+    SelectObject(dc, old);
+    const RECT lr{chev.right + S(6), r.top, std::min(chev.right + S(6) + ls.cx, (LONG)r.right), r.bottom};
+    Theme_Text(dc, gi.label.c_str(), (int)gi.label.size(), lr, t.accentHi, f, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    const RECT cr{lr.right + S(8), r.top, lr.right + S(8) + cs.cx, r.bottom};
+    Theme_Text(dc, count.c_str(), (int)count.size(), cr, t.textFaint, f, DT_SINGLELINE | DT_VCENTER);
+    // Filet accent ~18 % jusqu'au bord.
+    RECT line{cr.right + S(10), (r.top + r.bottom) / 2, r.right - S(8), 0};
+    line.bottom = line.top + std::max(1, S(1));
+    if (line.right > line.left) Theme_Fill(dc, line, Theme_Blend(t.accent, t.view, 46));
+}
+
+// Couleur de l'indicateur Git : M orange, ?? vert, D rouge.
+COLORREF GitColor(wchar_t code) {
+    const ThemeColors& t = Theme();
+    switch (code) {
+        case L'M': case L'm': case L'R': case L'T': case L'C': return t.warn;
+        case L'?': case L'A': return t.ok;
+        case L'D': case L'U': return t.danger;
+        case L'!': return t.textFaint;
+    }
+    return t.textDim;
+}
+
+// Couleur du texte d'une cellule.
+COLORREF CellColor(const ListCtx& c, int sub) {
+    const ThemeColors& t = Theme();
+    if (g_row.cut) return t.textFaint;
+    const int key = sub >= 0 && sub < (int)c.cols->size() ? (*c.cols)[(size_t)sub].key : COL_NAME;
+    if (key == COL_NAME) return g_row.hidden ? t.textDim : g_row.sel && g_row.focused ? t.textHi : t.text;
+    if (g_row.hidden) return t.textDim;
+    if (key == COL_SIZE) return t.textMid;
+    if (key == COL_GIT && c.active && g_row.idx >= 0) return GitColor(GitCodeOf(g_row.idx));
+    return t.textDim;
+}
+
+// Jauge d'espace d'un lecteur : 4 px arrondie, rouge au-delà de 90 %.
+void DrawDriveMeter(HDC dc, RECT bar, const DriveInfo& di) {
+    if (!di.total || bar.right - bar.left < S(20)) return;
+    const ThemeColors& t = Theme();
+    const double used = 1.0 - (double)di.free / (double)di.total;
+    const int rad = S(2);
+    Theme_FillRound(dc, bar, rad, t.meterTrack);
+    RECT fill = bar;
+    fill.right = bar.left + (LONG)((bar.right - bar.left) * std::clamp(used, 0.0, 1.0) + 0.5);
+    if (fill.right - fill.left >= 2 * rad) Theme_FillRound(dc, fill, rad, used >= 0.9 ? t.danger : t.meterFill);
+}
+
+// Liste vide : icône et texte centrés, au lieu d'une zone muette.
+void DrawEmptyState(HDC dc, const ListCtx& c) {
+    const View& v = *c.v;
+    if (!v.data || !v.order.empty() || (c.active && g_pending.active)) return;
+    const DirData& d = *v.data;
+    const std::wstring& filter = c.active ? g_filter : g_passive.filter;
+    Glyph g = Glyph::Folder;
+    std::wstring text;
+    if (!filter.empty()) {
+        g = Glyph::Filter;
+        text = L"Aucun élément ne correspond à « " + filter + L" »";
+    } else if (!d.query.empty()) {
+        g = Glyph::Search;
+        text = d.searchDone ? L"Aucun résultat pour « " + d.query + L" »" : std::wstring(L"Recherche en cours…");
+    } else if (!v.sorted.empty()) {
+        g = Glyph::Filter;
+        text = L"Tous les éléments sont masqués par les filtres de colonne";
+    } else if (d.isRoot()) {
+        g = Glyph::Drive;
+        text = L"Aucun lecteur";
+    } else if (d.server) {
+        g = Glyph::Network;
+        text = L"Aucun partage visible sur ce serveur";
+    } else if (!d.entries.empty()) {
+        g = Glyph::Info;
+        text = L"Ce dossier ne contient que des éléments masqués";
+    } else {
+        text = L"Ce dossier est vide";
+    }
+    RECT rc;
+    GetClientRect(c.lv, &rc);
+    if (HWND hdr = ListView_GetHeader(c.lv); hdr && IsWindowVisible(hdr)) {
+        RECT hr;
+        GetWindowRect(hdr, &hr);
+        rc.top += hr.bottom - hr.top;
+    }
+    const ThemeColors& t = Theme();
+    const int icon = S(40), cy = rc.top + std::max(S(24), (int)(rc.bottom - rc.top) / 3);
+    const RECT ir{rc.left, cy - icon, rc.right, cy};
+    Glyph_Draw(dc, g, ir, t.textFaint, icon);
+    const RECT tr{rc.left + S(16), cy + S(12), rc.right - S(16), cy + S(12) + 3 * g_fontH};
+    Theme_Text(dc, text.c_str(), (int)text.size(), tr, t.textDim, Theme_Font(ThemeFont::Ui, g_dpi),
+               DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+}
+
+LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd) {
+    if (GetEnvironmentVariableW(L"FE_A", nullptr, 0)) return CDRF_DODEFAULT;
+    const ListCtx c = CtxOf(cd->nmcd.hdr.hwndFrom);
+    const View& v = *c.v;
+    HDC dc = cd->nmcd.hdc;
     switch (cd->nmcd.dwDrawStage) {
-        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
-        case CDDS_ITEMPREPAINT: return CDRF_NOTIFYPOSTPAINT;
-        case CDDS_ITEMPOSTPAINT: {
+        case CDDS_PREPAINT:
+            g_listFocused[ListSide(c.lv)] = GetFocus() == c.lv;
+            return CDRF_NOTIFYITEMDRAW | (v.data && v.order.empty() ? CDRF_NOTIFYPOSTPAINT : 0);
+        case CDDS_POSTPAINT:
+            DrawEmptyState(dc, c);
+            return CDRF_DODEFAULT;
+        case CDDS_ITEMPREPAINT: {
+            const int row = (int)cd->nmcd.dwItemSpec;
+            if (const int g = GroupOfRow(v, row); g >= 0) {
+                DrawGroupHeader(dc, c, v.groups[(size_t)g], row);
+                return CDRF_SKIPDEFAULT;
+            }
+            const int idx = EntryOfRow(v, row);
+            g_row.idx = idx;
+            // État lu dans la liste (uItemState d'une liste virtuelle n'est pas fiable ici).
+            g_row.sel = ListView_GetItemState(c.lv, row, LVIS_SELECTED) != 0;
+            const bool hot = ListView_GetHotItem(c.lv) == row;
+            g_row.focused = g_listFocused[ListSide(c.lv)];
+            g_row.cut = idx >= 0 && (size_t)idx < v.cut.size() && v.cut[idx];
+            g_row.hidden = idx >= 0 && !v.data->isRoot() && (v.data->entries[idx].attr & FILE_ATTRIBUTE_HIDDEN);
+            const bool drop = c.active && row == g_dropRow;
+            const bool details = c.mode == VM_DETAILS;
+            RECT r;
+            if (ListView_GetItemRect(c.lv, row, &r, LVIR_BOUNDS)) {
+                if (details) {  // toute la largeur visible, marges de ~8 px autour du texte
+                    RECT client;
+                    GetClientRect(c.lv, &client);
+                    r.left = std::max(r.left, client.left) + S(4);
+                    r.right = std::min(r.right, client.right) - S(4);
+                    r.bottom -= S(1);
+                }
+                const int radius = S(c.mode >= VM_ICONS ? ThemeMetrics::kRadiusTile : ThemeMetrics::kRadiusRow);
+                if (r.right > r.left) DrawRowBack(dc, r, g_row.sel, g_row.focused, hot, drop, radius);
+            }
+            // Le ListView ne peint plus ni sélection, ni survol, ni rectangle de focus : le fond ci-dessus suffit.
+            cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_HOT | CDIS_FOCUS);
+            cd->clrTextBk = CLR_NONE;
+            cd->clrText = CellColor(c, 0);
+            if (!details) return CDRF_NEWFONT;
+            const bool meters = c.active && v.data && v.data->isRoot();
+            return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | (meters ? CDRF_NOTIFYPOSTPAINT : 0);
+        }
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
+            cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_HOT | CDIS_FOCUS);
+            cd->clrTextBk = CLR_NONE;
+            cd->clrText = CellColor(c, cd->iSubItem);
+            return CDRF_NEWFONT;
+        case CDDS_ITEMPOSTPAINT: {  // Ce PC : jauge d'occupation dans la colonne « Utilisation »
             const int row = (int)cd->nmcd.dwItemSpec;
             const DriveInfo* di = DriveOfEntry(EntryAt(row));
             const int col = ColIndex(COL_DATE);
             RECT r;
-            if (!di || !di->total || col < 1 || !ListView_GetSubItemRect(g_list, row, col, LVIR_BOUNDS, &r)) break;
-            const int h = std::max(S(6), (int)(r.bottom - r.top) / 2);
-            RECT bar{r.left + S(6), r.top + (r.bottom - r.top - h) / 2, r.right - S(6), 0};
-            bar.bottom = bar.top + h;
-            if (bar.right - bar.left < S(20)) break;
-            const double used = 1.0 - (double)di->free / (double)di->total;
-            RECT fill = bar;
-            fill.right = bar.left + (LONG)((bar.right - bar.left) * used + 0.5);
-            HBRUSH back = CreateSolidBrush(RGB(230, 230, 230));
-            HBRUSH front = CreateSolidBrush(used >= 0.9 ? RGB(218, 38, 38) : RGB(38, 160, 218));
-            HBRUSH edge = CreateSolidBrush(RGB(188, 188, 188));
-            FillRect(cd->nmcd.hdc, &bar, back);
-            FillRect(cd->nmcd.hdc, &fill, front);
-            FrameRect(cd->nmcd.hdc, &bar, edge);
-            DeleteObject(back);
-            DeleteObject(front);
-            DeleteObject(edge);
+            if (!di || !di->total || col < 1 || !ListView_GetSubItemRect(c.lv, row, col, LVIR_BOUNDS, &r)) break;
+            const int h = std::max(2, S(4));
+            const RECT bar{r.left + S(8), r.top + (r.bottom - r.top - h) / 2, r.right - S(8), r.top + (r.bottom - r.top - h) / 2 + h};
+            DrawDriveMeter(dc, bar, *di);
             break;
         }
     }
     return CDRF_DODEFAULT;
 }
+
+// ── En-tête de colonnes (SysHeader32) : dessiné par nous ──
+// Fond de la liste, texte atténué, colonne triée en accent avec un chevron fin, séparateurs
+// discrets, filet bas. Le bouton ▾ (HDF_SPLITBUTTON) reste celui de l'en-tête : on ne fait
+// que le dessiner, ses clics passent par LVN_COLUMNDROPDOWN comme avant.
+
+void DrawChevron(HDC dc, int cx, int cy, bool up, COLORREF c) {
+    const int w = std::max(3, S(4)), h = std::max(2, S(2));
+    POINT p[3] = {{cx - w, up ? cy + h : cy - h}, {cx, up ? cy - h : cy + h}, {cx + w, up ? cy + h : cy - h}};
+    HGDIOBJ old = SelectObject(dc, Theme_Pen(c, std::max(1, S(1))));
+    Polyline(dc, p, 3);
+    SelectObject(dc, old);
+}
+
+LRESULT HeaderCustomDraw(NMCUSTOMDRAW* cd) {
+    if (GetEnvironmentVariableW(L"FE_C", nullptr, 0)) return CDRF_DODEFAULT;
+    HWND hdr = cd->hdr.hwndFrom;
+    HDC dc = cd->hdc;
+    const ThemeColors& t = Theme();
+    switch (cd->dwDrawStage) {
+        case CDDS_PREPAINT: {
+            RECT r;
+            GetClientRect(hdr, &r);
+            Theme_Fill(dc, r, t.view);
+            return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+        }
+        case CDDS_ITEMPREPAINT: {
+            const int i = (int)cd->dwItemSpec;
+            RECT r = cd->rc;
+            const bool hot = (cd->uItemState & CDIS_HOT) != 0;
+            Theme_Fill(dc, r, hot ? t.hover : t.view);
+            wchar_t text[260] = {};
+            HDITEMW hi{};
+            hi.mask = HDI_TEXT | HDI_FORMAT;
+            hi.pszText = text;
+            hi.cchTextMax = _countof(text);
+            Header_GetItem(hdr, i, &hi);
+            const bool up = (hi.fmt & HDF_SORTUP) != 0, down = (hi.fmt & HDF_SORTDOWN) != 0;
+            RECT tr{r.left + S(8), r.top, r.right - S(8), r.bottom - S(1)};
+            RECT dd{};
+            if ((hi.fmt & HDF_SPLITBUTTON) && Header_GetItemDropDownRect(hdr, i, &dd)) {
+                tr.right = std::min(tr.right, dd.left);
+                if (hot) DrawChevron(dc, (dd.left + dd.right) / 2, (r.top + r.bottom) / 2, false, t.textDim);
+            }
+            if (up || down) {
+                DrawChevron(dc, tr.right - S(4), (r.top + r.bottom) / 2, up, t.accentText);
+                tr.right -= S(14);
+            }
+            const UINT align = (hi.fmt & HDF_RIGHT) ? DT_RIGHT : (hi.fmt & HDF_CENTER) ? DT_CENTER : DT_LEFT;
+            if (tr.right > tr.left)
+                Theme_Text(dc, text, -1, tr, up || down ? t.accentText : t.textDim, Theme_Font(ThemeFont::Small, g_dpi),
+                           DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align);
+            const RECT sep{r.right - 1, r.top + S(7), r.right, r.bottom - S(7)};  // séparateur discret
+            Theme_Fill(dc, sep, t.border);
+            return CDRF_SKIPDEFAULT;
+        }
+        case CDDS_POSTPAINT: {
+            RECT rc;
+            GetClientRect(hdr, &rc);
+            LONG right = rc.left;  // au-delà de la dernière colonne : le fond, pas celui du thème
+            for (int i = 0, n = Header_GetItemCount(hdr); i < n; ++i) {
+                RECT ir;
+                if (Header_GetItemRect(hdr, i, &ir)) right = std::max(right, ir.right);
+            }
+            if (right < rc.right) Theme_Fill(dc, {right, rc.top, rc.right, rc.bottom}, t.view);
+            Theme_Fill(dc, {rc.left, rc.bottom - std::max(1, S(1)), rc.right, rc.bottom}, t.border);
+            return CDRF_DODEFAULT;
+        }
+    }
+    return CDRF_DODEFAULT;
+}
+
+// ── Saisie du renommage en place : champ sombre, bordure accent ──
+// (WM_CTLCOLOREDIT de cette saisie arrive à la liste, sa mère : traité dans ListSubclass.)
+LRESULT CALLBACK RenameEditProc(HWND ed, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_NCPAINT) {
+        const LRESULT r = DefSubclassProc(ed, msg, wp, lp);
+        if (HDC dc = GetWindowDC(ed)) {
+            RECT w;
+            GetWindowRect(ed, &w);
+            OffsetRect(&w, -w.left, -w.top);
+            FrameRect(dc, &w, Theme_Brush(Theme().accent));
+            ReleaseDC(ed, dc);
+        }
+        return r;
+    }
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(ed, RenameEditProc, 1);
+    return DefSubclassProc(ed, msg, wp, lp);
+}
+
+void ThemeRenameEdit(HWND ed) {
+    if (!ed) return;
+    SetWindowSubclass(ed, RenameEditProc, 1, 0);
+    SetWindowPos(ed, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+// Sous-classement des deux listes : en-tête de colonnes et couleurs de la saisie du renommage.
+LRESULT CALLBACK ListSubclass(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_NOTIFY:
+            if (auto* h = (NMHDR*)lp; h->code == NM_CUSTOMDRAW && h->hwndFrom == ListView_GetHeader(lv))
+                return HeaderCustomDraw((NMCUSTOMDRAW*)lp);
+            break;
+        case WM_CTLCOLOREDIT:
+            if ((HWND)lp == ListView_GetEditControl(lv)) {
+                SetTextColor((HDC)wp, Theme().textHi);
+                SetBkColor((HDC)wp, Theme().field);
+                return (LRESULT)Theme_Brush(Theme().field);
+            }
+            break;
+        case WM_NCDESTROY: RemoveWindowSubclass(lv, ListSubclass, 1); break;
+    }
+    return DefSubclassProc(lv, msg, wp, lp);
+}
+
+// ── Barre d'état : dessinée par nous (même API : SB_SETTEXT, SB_SETPARTS, NM_CLICK) ──
+// Fond statusbar, filet haut, police Small ; contenu en textDim, sélection en text,
+// temps de lecture / tri en textFaint (aligné à droite).
+void PaintStatus(HWND sb, HDC dc) {
+    if (GetEnvironmentVariableW(L"FE_D", nullptr, 0)) return;
+    const ThemeColors& t = Theme();
+    RECT rc;
+    GetClientRect(sb, &rc);
+    Theme_Fill(dc, rc, t.statusbar);
+    Theme_Fill(dc, {rc.left, rc.top, rc.right, rc.top + std::max(1, S(1))}, t.border);
+    const int n = (int)SendMessageW(sb, SB_GETPARTS, 0, 0);
+    HFONT f = Theme_Font(ThemeFont::Small, g_dpi);
+    for (int i = 0; i < n; ++i) {
+        RECT pr;
+        if (!SendMessageW(sb, SB_GETRECT, i, (LPARAM)&pr)) continue;
+        const int len = LOWORD(SendMessageW(sb, SB_GETTEXTLENGTHW, i, 0));
+        if (len <= 0) continue;
+        std::wstring s((size_t)len + 1, L'\0');
+        SendMessageW(sb, SB_GETTEXTW, i, (LPARAM)s.data());
+        s.resize(wcslen(s.c_str()));
+        pr.top = rc.top;
+        pr.bottom = rc.bottom;
+        pr.left += S(10);
+        pr.right -= S(10);
+        const COLORREF c = i == SB_MAIN ? t.textDim : i == SB_SEL ? t.text : t.textFaint;
+        Theme_Text(dc, s.c_str(), (int)s.size(), pr, c, f,
+                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | (i == SB_PERF ? DT_RIGHT : DT_LEFT));
+    }
+}
+
+LRESULT CALLBACK StatusSubclass(HWND sb, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(sb, &ps);
+            RECT rc;
+            GetClientRect(sb, &rc);
+            HDC mem = CreateCompatibleDC(dc);  // double tampon : la barre change souvent (copies)
+            HBITMAP bmp = CreateCompatibleBitmap(dc, std::max(1, (int)rc.right), std::max(1, (int)rc.bottom));
+            HGDIOBJ old = SelectObject(mem, bmp);
+            PaintStatus(sb, mem);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(sb, &ps);
+            return 0;
+        }
+        case WM_NCDESTROY: RemoveWindowSubclass(sb, StatusSubclass, 1); break;
+    }
+    return DefSubclassProc(sb, msg, wp, lp);
+}
+
+// ── En-têtes du double panneau (SS_OWNERDRAW) ──
+// Actif : fond accent ~14 % + liseré 2 px en haut, texte clair ; inactif : texte atténué.
+void DrawPaneHeader(const DRAWITEMSTRUCT* di, int side) {
+    const ThemeColors& t = Theme();
+    const bool on = side == g_side;
+    RECT r = di->rcItem;
+    Theme_Fill(di->hDC, r, on ? Theme_Blend(t.accent, t.view, 36) : t.view);
+    if (on) Theme_Fill(di->hDC, {r.left, r.top, r.right, r.top + std::max(1, S(2))}, t.accentHi);
+    wchar_t text[1024] = {};
+    GetWindowTextW(di->hwndItem, text, _countof(text));
+    r.left += S(10);
+    r.right -= S(10);
+    r.top += on ? S(2) : 0;
+    Theme_Text(di->hDC, text, -1, r, on ? t.textHi : t.textDim, Theme_Font(ThemeFont::Ui, g_dpi),
+               DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS);
+}
+
 // ───────────────────────────── Affichage mémorisé par dossier ─────────────────────────────
 //
 // HKCU\Software\FastExplorer\Views : une valeur par dossier dont on a changé
@@ -5662,6 +5985,16 @@ bool g_gitBusy = false, g_gitAgain = false;
 
 bool GitShown() { return g_git.on && HasView() && _wcsicmp(g_git.dir.c_str(), g_path.c_str()) == 0; }
 
+// Code Git (M, ?, D…) d'un élément, 0 : aucun.
+wchar_t GitCodeOf(int idx) {
+    if (!GitShown()) return 0;
+    if (const auto all = g_git.states.find(L"*"); all != g_git.states.end()) return all->second;
+    std::wstring n = NameOf(idx);
+    CharLowerBuffW(n.data(), (DWORD)n.size());
+    const auto it = g_git.states.find(n);
+    return it == g_git.states.end() ? 0 : it->second;
+}
+
 std::wstring GitStateOf(int idx) {
     if (!GitShown()) return L"";
     if (const auto all = g_git.states.find(L"*"); all != g_git.states.end()) return Git_StateText(all->second);
@@ -5743,7 +6076,7 @@ void OnGitResult(std::unique_ptr<GitResult> r) {
     g_git.states = std::move(r->states);
     if (was != GitShown()) UpdateColumnsForView();
     UpdateGitButton();
-    ListRedraw(false);
+    InvalidateRect(g_list, nullptr, FALSE);  // colonne Git à jour (ListRedraw(false) gelait la liste pour de bon)
 }
 
 void GitSwitchTo(const std::wstring& branch) {
@@ -6609,7 +6942,8 @@ void ApplyImageList() {
 void Layout() {
     RECT rc;
     GetClientRect(g_hwnd, &rc);
-    SendMessageW(g_status, WM_SIZE, 0, 0);
+    // Barre d'état dessinée par nous (CCS_NORESIZE) : hauteur du thème, collée en bas.
+    MoveWindow(g_status, 0, rc.bottom - S(ThemeMetrics::kStatusHeight), rc.right, S(ThemeMetrics::kStatusHeight), TRUE);
     {  // zones de la barre d'état : sélection et temps de lecture à droite
         const int perfW = S(340), selW = S(260);
         int parts[3] = {std::max(S(120), (int)rc.right - perfW - selW), std::max(S(240), (int)rc.right - perfW), -1};
@@ -6761,8 +7095,9 @@ void CreateChildren(HWND hwnd) {
                                                   (ExplorerFlag(L"ShowInfoTip", 1) ? LVS_EX_INFOTIP : 0));
         ListView_SetCallbackMask(lv, LVIS_OVERLAYMASK | LVIS_CUT | LVIS_DROPHILITED);  // fournis par LVN_GETDISPINFO
         Theme_ApplyListView(lv, Theme().view);
+        SetWindowSubclass(lv, ListSubclass, 1, 0);  // en-tête de colonnes, saisie du renommage
         g_lists[k] = lv;
-        g_paneHdr[k] = CreateWindowExW(0, WC_STATICW, L"", WS_CHILD | SS_NOTIFY | SS_PATHELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX,
+        g_paneHdr[k] = CreateWindowExW(0, WC_STATICW, L"", WS_CHILD | SS_NOTIFY | SS_OWNERDRAW | SS_NOPREFIX,
                                        0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)(ID_HDR0 + k), g_inst, nullptr);
     }
     g_list = g_lists[0];
@@ -6778,8 +7113,9 @@ void CreateChildren(HWND hwnd) {
     g_pane = Pane_Create(hwnd, ID_PANE, [](const std::wstring& text) { SetStatus(text); });
     g_term = Term_Create(hwnd, ID_TERM);
 
-    g_status = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, hwnd,
+    g_status = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | CCS_NORESIZE | CCS_NOPARENTALIGN, 0, 0, 0, 0, hwnd,
                                (HMENU)ID_STATUS, g_inst, nullptr);
+    SetWindowSubclass(g_status, StatusSubclass, 1, 0);  // dessinée par nous, hauteur fixe
     ApplyFont();
     ApplyImageList();
     UpdateSortArrow();
@@ -7096,6 +7432,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 switch (hdr->code) {
                     case LVN_GETDISPINFOW: FillPassive(((NMLVDISPINFOW*)lp)->item); return 0;
                     case NM_SETFOCUS: SwitchSide(); return 0;  // clic : elle devient active
+                    case NM_CUSTOMDRAW: return ListCustomDraw((NMLVCUSTOMDRAW*)lp);
                     case LVN_ODFINDITEMW: return -1;
                 }
                 return 0;
@@ -7108,7 +7445,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         ScheduleSelectionSummary();
                     return 0;
                 case LVN_ODSTATECHANGED: ScheduleSelectionSummary(); return 0;  // plage (Maj+clic, Ctrl+A)
-                case NM_CUSTOMDRAW: return OnListCustomDraw((NMLVCUSTOMDRAW*)lp);
+                case NM_CUSTOMDRAW: return ListCustomDraw((NMLVCUSTOMDRAW*)lp);
                 case LVN_GETINFOTIPW: OnInfoTip((NMLVGETINFOTIPW*)lp); return 0;
                 case LVN_COLUMNDROPDOWN: {
                     const int c = ((NMLISTVIEW*)lp)->iSubItem;
@@ -7138,7 +7475,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 case LVN_BEGINDRAG:
                 case LVN_BEGINRDRAG: StartDrag(((NMLISTVIEW*)lp)->ptAction); return 0;
-                case LVN_BEGINLABELEDITW: return OnBeginLabelEdit((NMLVDISPINFOW*)lp);
+                case LVN_BEGINLABELEDITW: {
+                    const BOOL refused = OnBeginLabelEdit((NMLVDISPINFOW*)lp);
+                    if (!refused) ThemeRenameEdit(ListView_GetEditControl(g_list));  // champ sombre, bordure accent
+                    return refused;
+                }
                 case LVN_ENDLABELEDITW: OnEndLabelEdit((NMLVDISPINFOW*)lp); return FALSE;  // la liste relira le nom
             }
             break;
@@ -7147,14 +7488,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_SELSUM: ShowSelectionSummary(); return 0;
         case WM_APP_CMDMENU: OnCommandDropdown((int)wp); return 0;
         case WM_APP_PASSIVE: OnPassiveData((DirData*)lp); return 0;
-        case WM_CTLCOLORSTATIC:  // chemins du double panneau : celui du panneau actif en surbrillance
-            for (int s = 0; s < 2; ++s)
-                if ((HWND)lp == g_paneHdr[s]) {
-                    const bool on = s == g_side;
-                    SetBkColor((HDC)wp, GetSysColor(on ? COLOR_HIGHLIGHT : COLOR_3DFACE));
-                    SetTextColor((HDC)wp, GetSysColor(on ? COLOR_HIGHLIGHTTEXT : COLOR_GRAYTEXT));
-                    return (LRESULT)GetSysColorBrush(on ? COLOR_HIGHLIGHT : COLOR_3DFACE);
-                }
+        case WM_DRAWITEM:  // ── en-têtes du double panneau (D2) ; les autres contrôles propriétaires suivent ──
+            if (wp == ID_HDR0 || wp == ID_HDR1) {
+                DrawPaneHeader((const DRAWITEMSTRUCT*)lp, (int)wp - ID_HDR0);
+                return TRUE;
+            }
             break;
         case WM_DESTROY:
             g_target.store(nullptr);

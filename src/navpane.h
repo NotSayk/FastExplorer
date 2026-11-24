@@ -72,6 +72,7 @@ struct NavFolder {
     int icon = -1;      // icône système, -1 = dossier ordinaire
     bool hasChildren = true;
     NavPin pin = NavPin::None;
+    uint64_t total = 0, free = 0;  // lecteur : espace (déjà lu avec Ce PC ; 0 = inconnu)
 };
 // Contenu de l'Accès rapide (COM initialisé), dans cet ordre :
 //   1. les épingles de Windows ; si son Accès rapide ne répond pas (Explorateur
