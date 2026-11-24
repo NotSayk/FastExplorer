@@ -1,5 +1,6 @@
 #include "shellmenu.h"
 
+#include "menu.h"
 #include "paths.h"
 
 #include <shellapi.h>  // SEE_MASK_* (utilisés par CMIC_MASK_*)
@@ -517,7 +518,7 @@ bool ShellMenu_Show(HWND owner, const std::wstring& folder, const std::vector<st
         HMENU own = extras.empty() ? nullptr : CreatePopupMenu();
         if (!own) return false;
         AddExtras(own, extras, false);
-        const UINT cmd = (UINT)TrackPopupMenuEx(own, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr);
+        const UINT cmd = (UINT)Menu_Track(own, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr);
         DestroyMenu(own);
         RunExtra(cmd, extras);
         return true;

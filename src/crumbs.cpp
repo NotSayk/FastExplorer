@@ -1,6 +1,7 @@
 #include "crumbs.h"
 #include "shellns.h"
 
+#include "menu.h"
 #include "navpane.h"
 
 #include <windowsx.h>
@@ -225,8 +226,9 @@ const std::wstring* TrackUnder(int hit, HMENU menu, const std::vector<const std:
     MapWindowPoints(g_wnd, nullptr, (POINT*)&r, 2);
     g_pressed = hit;
     InvalidateRect(g_wnd, nullptr, FALSE);
-    const UINT cmd = (UINT)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL,
-                                            r.left, r.bottom, g_wnd, nullptr);
+    const TPMPARAMS excl{sizeof excl, r};  // le segment reste visible ; son nouveau clic referme le menu
+    const UINT cmd = Menu_Track(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL, r.left, r.bottom,
+                                g_wnd, &excl);
     g_pressed = -1;
     InvalidateRect(g_wnd, nullptr, FALSE);
     return cmd >= 1 && cmd <= paths.size() ? paths[cmd - 1] : nullptr;

@@ -52,6 +52,11 @@ struct ThemeColors {
     COLORREF synComment, synKeyword, synString, synPreproc, synType, synNumber;
     // Boutons de la barre de titre
     COLORREF capMin, capMax, capClose, capCloseHover;
+    // Menus et info-bulles (bloc D4)
+    COLORREF popupBorder;    // bordure intérieure des menus (blanc ~10 % sur popup)
+    COLORREF popupSep;       // séparateur de menu (blanc ~7 % sur popup)
+    COLORREF popupHot;       // ligne active d'un menu (accent ~24 % sur popup)
+    COLORREF tooltipBorder;  // bordure des info-bulles (blanc ~10 % sur tooltip)
 };
 
 const ThemeColors& Theme();

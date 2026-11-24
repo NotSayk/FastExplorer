@@ -21,6 +21,7 @@
 #include "thumbs.h"
 #include "jobs.h"
 #include "listing.h"
+#include "menu.h"
 #include "crumbs.h"
 #include "navpane.h"
 #include "panes.h"
@@ -1847,7 +1848,7 @@ void ShowHeaderMenu(POINT pt) {
         AppendMenuW(m, MF_STRING, kReset, L"Colonnes par défaut");
         AppendMenuW(m, MF_STRING, kMore, L"Plus…");
     }
-    const UINT cmd = (UINT)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, nullptr);
+    const UINT cmd = (UINT)Menu_Track(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd);
     DestroyMenu(m);
     if (cmd == kFit) FitColumns();
     else if (cmd == kMore) ChooseColumns();
@@ -2649,7 +2650,7 @@ void ShowHistoryMenu(bool back) {
     }
     RECT r;
     GetWindowRect(back ? g_btnBack : g_btnFwd, &r);
-    const UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom,
+    const UINT cmd = Menu_Track(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom,
                                       g_hwnd, nullptr);
     DestroyMenu(m);
     if (cmd) {
@@ -2794,7 +2795,7 @@ void ShowTypedHistory() {
     }
     RECT r;
     GetWindowRect(g_addr, &r);
-    const UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, g_hwnd, nullptr);
+    const UINT cmd = (UINT)Menu_Track(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, g_hwnd, nullptr);
     DestroyMenu(m);
     if (cmd >= 1 && cmd <= typed.size()) {
         SetWindowTextW(g_addr, typed[cmd - 1].c_str());
@@ -4712,7 +4713,7 @@ void ShowTabMenu(int hit, POINT pt) {    HMENU m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING | (g_tabList.size() > 1 ? 0 : MF_GRAYED), 4, L"Fermer les autres onglets");
         AppendMenuW(m, MF_STRING | (hit + 1 < (int)g_tabList.size() ? 0 : MF_GRAYED), 6, L"Fermer les onglets à droite");
     }
-    const UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, g_hwnd, nullptr);
+    const UINT cmd = Menu_Track(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, g_hwnd, nullptr);
     DestroyMenu(m);
     switch (cmd) {
         case 1: NewTab(L"", true); break;
@@ -4817,7 +4818,7 @@ void ShowNetMenu(POINT pt, const std::vector<int>& sel) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, kRefresh, L"Actualiser\tF5");
     }
-    const UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd, nullptr);
+    const UINT cmd = Menu_Track(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd, nullptr);
     DestroyMenu(m);
     switch (cmd) {
         case kOpen: if (!sel.empty()) ActivateEntry(sel[0]); break;
@@ -4908,7 +4909,7 @@ void ShowVirtualMenu(POINT pt, const std::vector<int>& sel) {
         AppendMenuW(m, MF_STRING, kRefresh, L"Actualiser\tF5");
     }
     if (bin && !sel.empty()) SetMenuDefaultItem(m, kRestore, FALSE);
-    const UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd, nullptr);
+    const UINT cmd = Menu_Track(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd, nullptr);
     DestroyMenu(m);
     switch (cmd) {
         case kOpen:
@@ -4946,7 +4947,7 @@ void ShowArchiveMenu(POINT pt, const std::vector<int>& sel) {
         AppendMenuW(m, MF_STRING, kRefresh, L"Actualiser\tF5");
         AppendMenuW(m, MF_STRING, kProps, L"Propriétés de l'archive\tAlt+Entrée");
     }
-    const UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd, nullptr);
+    const UINT cmd = Menu_Track(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, g_hwnd, nullptr);
     DestroyMenu(m);
     switch (cmd) {
         case kOpen:
@@ -5206,7 +5207,7 @@ void ShowOwnMenu(const std::vector<MenuExtra>& items, POINT pt, UINT flags = TPM
     };
     HMENU m = CreatePopupMenu();
     add(m, items);
-    const UINT cmd = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | flags, pt.x, pt.y, g_hwnd, nullptr);
+    const UINT cmd = (UINT)Menu_Track(m, TPM_RETURNCMD | flags, pt.x, pt.y, g_hwnd, nullptr);
     DestroyMenu(m);
     if (cmd && cmd <= flat.size() && flat[cmd - 1]->run) flat[cmd - 1]->run();
 }
@@ -5829,6 +5830,7 @@ void CreateCommandBar(HWND parent) {
     SendMessageW(g_cmdBar, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
     SendMessageW(g_cmdBar, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DRAWDDARROWS | TBSTYLE_EX_HIDECLIPPEDBUTTONS);
     SendMessageW(g_cmdBar, TB_SETIMAGELIST, 0, 0);  // texte seul
+    Tip_Apply((HWND)SendMessageW(g_cmdBar, TB_GETTOOLTIPS, 0, 0));
 }
 
 // (Re)crée les boutons : leur largeur se calcule avec la police du moment.
@@ -6761,6 +6763,7 @@ void CreateChildren(HWND hwnd) {
                                                   (ExplorerFlag(L"ShowInfoTip", 1) ? LVS_EX_INFOTIP : 0));
         ListView_SetCallbackMask(lv, LVIS_OVERLAYMASK | LVIS_CUT | LVIS_DROPHILITED);  // fournis par LVN_GETDISPINFO
         Theme_ApplyListView(lv, Theme().view);
+        Tip_Apply(ListView_GetToolTips(lv));
         g_lists[k] = lv;
         g_paneHdr[k] = CreateWindowExW(0, WC_STATICW, L"", WS_CHILD | SS_NOTIFY | SS_PATHELLIPSIS | SS_CENTERIMAGE | SS_NOPREFIX,
                                        0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)(ID_HDR0 + k), g_inst, nullptr);
