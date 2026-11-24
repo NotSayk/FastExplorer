@@ -68,6 +68,9 @@ struct ThemeColors {
     COLORREF infoBg;        // pastille d'icône info : accent 12 % sur window
     COLORREF dangerBg;      // pastille d'icône danger : danger 14 %
     COLORREF warnBg;        // pastille d'icône avertissement : warn 14 %
+    // Jauges d'espace des lecteurs (liste Ce PC, volet de navigation)
+    COLORREF meterTrack;    // fond de la jauge (blanc ~8 % sur view)
+    COLORREF meterFill;     // #6084D2 : occupation (danger au-delà de 90 %)
 };
 
 const ThemeColors& Theme();

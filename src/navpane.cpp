@@ -1,6 +1,7 @@
 #include "navpane.h"
 
 #include "menu.h"
+#include "glyphs.h"
 #include "theme.h"
 #include "places.h"
 
@@ -13,6 +14,7 @@
 #include <propsys.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
 #include <uxtheme.h>
 #include <windowsx.h>
@@ -27,6 +29,7 @@
 
 #pragma comment(lib, "propsys")
 #pragma comment(lib, "uxtheme")
+#pragma comment(lib, "shlwapi")
 
 using Microsoft::WRL::ComPtr;
 
@@ -94,9 +97,11 @@ std::vector<NavFolder> FoldersOf(const DirData& d, bool probeChildren) {
             f.icon = e.icon;
         } else if (d.isRoot()) {
             f.path = d.name(e);
-            f.text = DriveDisplayName(f.path, e.extra,
-                                      i < d.drives.size() ? d.drives[i] : DriveInfo{});
+            const DriveInfo di = i < d.drives.size() ? d.drives[i] : DriveInfo{};
+            f.text = DriveDisplayName(f.path, e.extra, di);
             f.icon = e.icon;
+            f.total = di.total;
+            f.free = di.free;
         } else {
             f.text = d.name(e);
             f.path = Join(d.path, d.name(e));
@@ -116,7 +121,11 @@ struct Node {
     std::wstring path;
     HTREEITEM h = nullptr;
     bool loaded = false, loading = false, expandWhenLoaded = false;
+    uint64_t total = 0, free = 0;  // lecteur : jauge d'espace sous le nom (0 = inconnu)
 };
+
+// Lecteur dont l'espace est connu : ligne double (nom, puis jauge et « x libres sur y »).
+bool HasMeter(const NavFolder& f, Kind kind) { return kind == Kind::Drive && f.total > 0; }
 
 HWND g_tree = nullptr, g_parent = nullptr;
 UINT g_msg = 0;
@@ -160,15 +169,19 @@ uintptr_t IdOf(HTREEITEM h) {
 
 HTREEITEM Insert(HTREEITEM parent, HTREEITEM after, const NavFolder& f, Kind kind) {
     const uintptr_t id = g_nextId++;
-    g_nodes[id] = Node{kind, f.path};
+    Node node{kind, f.path};
+    node.total = f.total;
+    node.free = f.free;
+    g_nodes[id] = std::move(node);
     TVINSERTSTRUCTW is{};
     is.hParent = parent;
     is.hInsertAfter = after;
-    is.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM | TVIF_CHILDREN;
-    is.item.pszText = (LPWSTR)f.text.c_str();
-    is.item.iImage = is.item.iSelectedImage = f.icon >= 0 ? f.icon : g_folderIcon;
-    is.item.lParam = (LPARAM)id;
-    is.item.cChildren = (kind == Kind::Pinned) ? 0 : (f.hasChildren ? 1 : 0);
+    is.itemex.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM | TVIF_CHILDREN | TVIF_INTEGRAL;
+    is.itemex.pszText = (LPWSTR)f.text.c_str();
+    is.itemex.iImage = is.itemex.iSelectedImage = f.icon >= 0 ? f.icon : g_folderIcon;
+    is.itemex.lParam = (LPARAM)id;
+    is.itemex.cChildren = (kind == Kind::Pinned) ? 0 : (f.hasChildren ? 1 : 0);
+    is.itemex.iIntegral = HasMeter(f, kind) ? 2 : 1;
     HTREEITEM h = TreeView_InsertItem(g_tree, &is);
     if (h) g_nodes[id].h = h;
     else g_nodes.erase(id);
@@ -223,6 +236,20 @@ void SyncChildren(HTREEITEM parent, const std::vector<NavFolder>& want, Kind kin
             up.pszText = (LPWSTR)f.text.c_str();
             up.iImage = up.iSelectedImage = icon;
             TreeView_SetItem(g_tree, &up);
+        }
+        if (Node* n = NodeOf(it->second); n && (n->total != f.total || n->free != f.free)) {  // espace du lecteur
+            const bool had = n->total > 0;
+            n->total = f.total;
+            n->free = f.free;
+            if (had != HasMeter(f, n->kind)) {
+                TVITEMEXW ex{};
+                ex.mask = TVIF_INTEGRAL;
+                ex.hItem = it->second;
+                ex.iIntegral = HasMeter(f, n->kind) ? 2 : 1;
+                TreeView_SetItem(g_tree, (TVITEMW*)&ex);
+            }
+            RECT r;
+            if (TreeView_GetItemRect(g_tree, it->second, &r, FALSE)) InvalidateRect(g_tree, &r, FALSE);
         }
         prev = it->second;
     }
@@ -522,8 +549,115 @@ HWND NavPane_Create(HWND parent, UINT id, UINT msg, NavHost host) {
 }
 
 void NavPane_SetImageList(HIMAGELIST il) {
-    if (g_tree) TreeView_SetImageList(g_tree, il, TVSIL_NORMAL);  // le volet ne la détruit pas
+    if (!g_tree) return;
+    TreeView_SetImageList(g_tree, il, TVSIL_NORMAL);  // le volet ne la détruit pas
+    // Lignes du thème (28 px × échelle). Appelé après WM_SETFONT, qui remet la hauteur par défaut.
+    TreeView_SetItemHeight(g_tree, MulDiv(ThemeMetrics::kRowHeight, (int)GetDpiForWindow(g_tree), 96));
 }
+
+namespace {
+
+// ── Dessin du volet (thème Mystical Blue) ──
+// Chaque ligne est peinte par nous (CDRF_SKIPDEFAULT) : fond arrondi au survol, sélection
+// accent + barre de 2 px à gauche, titres de section en capitales, jauge d'espace des lecteurs.
+// Le TreeView garde la disposition et les clics (boutons de dépliage compris).
+
+int Px(int v) { return MulDiv(v, (int)GetDpiForWindow(g_tree), 96); }
+
+std::wstring SizeText(uint64_t bytes) {
+    wchar_t b[64] = {};
+    StrFormatByteSizeEx(bytes, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, b, _countof(b));
+    return b;
+}
+
+LRESULT TreeCustomDraw(NMTVCUSTOMDRAW* cd) {
+    if (GetEnvironmentVariableW(L"FE_B", nullptr, 0)) return CDRF_DODEFAULT;
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT: break;
+        default: return CDRF_DODEFAULT;
+    }
+    const ThemeColors& t = Theme();
+    const UINT dpi = GetDpiForWindow(g_tree);
+    HDC dc = cd->nmcd.hdc;
+    const auto h = (HTREEITEM)cd->nmcd.dwItemSpec;
+    RECT row;
+    if (!TreeView_GetItemRect(g_tree, h, &row, FALSE)) return CDRF_DODEFAULT;
+    wchar_t text[512] = {};
+    TVITEMW it{};
+    it.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_STATE | TVIF_CHILDREN | TVIF_PARAM;
+    it.stateMask = TVIS_SELECTED | TVIS_EXPANDED | TVIS_DROPHILITED;
+    it.hItem = h;
+    it.pszText = text;
+    it.cchTextMax = _countof(text);
+    if (!TreeView_GetItem(g_tree, &it)) return CDRF_DODEFAULT;
+    const auto f = g_nodes.find((uintptr_t)it.lParam);
+    const Node* n = f == g_nodes.end() ? nullptr : &f->second;
+
+    const bool sel = (it.state & TVIS_SELECTED) != 0, drop = (it.state & TVIS_DROPHILITED) != 0;
+    const bool hot = (cd->nmcd.uItemState & CDIS_HOT) != 0;
+    const bool section = n && !TreeView_GetParent(g_tree, h) && (n->kind == Kind::Quick || n->kind == Kind::Pc);
+    const bool meter = n && n->kind == Kind::Drive && n->total > 0;
+    const int line = Px(ThemeMetrics::kRowHeight);
+
+    Theme_Fill(dc, row, t.nav);
+    RECT pill{row.left + Px(6), row.top + Px(2), row.right - Px(6), row.bottom - Px(2)};
+    const int radius = Px(ThemeMetrics::kRadiusRow);
+    if (sel || drop) {
+        Theme_FillRound(dc, pill, radius, t.navSel);
+        const RECT bar{pill.left, pill.top + Px(5), pill.left + std::max(1, Px(2)), pill.bottom - Px(5)};
+        Theme_Fill(dc, bar, t.accentHi);
+    } else if (hot) {
+        Theme_FillRound(dc, pill, radius, t.hover);
+    }
+
+    // Bouton de dépliage : là où le TreeView l'attend (il en garde les clics).
+    RECT btn{};
+    TVGETITEMPARTRECTINFO part{h, &btn, TVGIPR_BUTTON};
+    if (it.cChildren && SendMessageW(g_tree, TVM_GETITEMPARTRECT, 0, (LPARAM)&part)) {
+        btn.top = row.top;
+        btn.bottom = row.top + line;
+        Glyph_Draw(dc, (it.state & TVIS_EXPANDED) ? Glyph::ChevronDown : Glyph::ChevronRight, btn, t.textFaint, Px(10));
+    }
+
+    RECT tr{};
+    TreeView_GetItemRect(g_tree, h, &tr, TRUE);  // zone du texte (après le retrait et l'icône)
+    RECT first{tr.left, row.top, pill.right - Px(8), row.top + line};
+    if (section) {  // titre de section : capitales atténuées, sans icône
+        std::wstring caps = text;
+        CharUpperBuffW(caps.data(), (DWORD)caps.size());
+        first.left = std::max(pill.left + Px(10), (LONG)(btn.right ? btn.right + Px(2) : tr.left - Px(20)));
+        Theme_Text(dc, caps.c_str(), (int)caps.size(), first, sel ? t.textHi : t.textDim, Theme_Font(ThemeFont::Caps, dpi),
+                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        return CDRF_SKIPDEFAULT;
+    }
+    if (HIMAGELIST il = TreeView_GetImageList(g_tree, TVSIL_NORMAL); il && it.iImage >= 0) {
+        int cx = 16, cy = 16;
+        ImageList_GetIconSize(il, &cx, &cy);
+        ImageList_Draw(il, it.iImage, dc, tr.left - cx - Px(3), row.top + (line - cy) / 2, ILD_TRANSPARENT);
+    }
+    first.left = tr.left + Px(2);
+    Theme_Text(dc, text, -1, first, sel ? t.textHi : t.text, Theme_Font(ThemeFont::Ui, dpi),
+               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    if (meter) {  // seconde ligne : jauge 4 px puis « x libres sur y »
+        const double used = 1.0 - (double)n->free / (double)n->total;
+        const int bh = std::max(2, Px(4)), rad = Px(2);
+        const RECT bar{first.left, row.top + line - Px(3), first.right, row.top + line - Px(3) + bh};
+        if (bar.right - bar.left > Px(20)) {
+            Theme_FillRound(dc, bar, rad, t.meterTrack);
+            RECT fill = bar;
+            fill.right = bar.left + (LONG)((bar.right - bar.left) * std::clamp(used, 0.0, 1.0) + 0.5);
+            if (fill.right - fill.left >= 2 * rad) Theme_FillRound(dc, fill, rad, used >= 0.9 ? t.danger : t.meterFill);
+        }
+        const std::wstring info = SizeText(n->free) + L" libres sur " + SizeText(n->total);
+        const RECT ir{first.left, bar.bottom + Px(2), first.right, row.bottom - Px(4)};
+        Theme_Text(dc, info.c_str(), (int)info.size(), ir, t.textDim, Theme_Font(ThemeFont::Small, dpi),
+                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    return CDRF_SKIPDEFAULT;
+}
+
+}  // namespace
 
 namespace {
 // Exécute le verbe « désépingler » de l'élément `path` de l'Accès rapide.
@@ -740,6 +874,7 @@ void NavPane_FolderListed(const DirData& d) {
 bool NavPane_Notify(const NMHDR* hdr, LRESULT* result) {
     if (!g_tree || hdr->hwndFrom != g_tree) return false;
     switch (hdr->code) {
+        case NM_CUSTOMDRAW: *result = TreeCustomDraw((NMTVCUSTOMDRAW*)hdr); return true;
         case TVN_ITEMEXPANDINGW: {
             const auto* nm = (const NMTREEVIEWW*)hdr;
             *result = FALSE;

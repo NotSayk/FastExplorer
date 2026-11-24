@@ -91,6 +91,8 @@ ThemeColors Build() {
     t.infoBg = Theme_Blend(t.accent, t.window, 31);
     t.dangerBg = Theme_Blend(t.danger, t.window, 36);
     t.warnBg = Theme_Blend(t.warn, t.window, 36);
+    t.meterTrack = Theme_Blend(kWhite, t.view, 20);
+    t.meterFill = Hex(0x6084D2);
     return t;
 }
 
