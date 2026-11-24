@@ -18,6 +18,8 @@
 #include "icons.h"
 #include "index.h"
 #include "theme.h"
+#include "glyphs.h"
+#include "titlebar.h"
 #include "thumbs.h"
 #include "jobs.h"
 #include "listing.h"
@@ -40,6 +42,7 @@
 
 #include <commctrl.h>
 #include <dbt.h>
+#include <dwmapi.h>
 #include <propkey.h>
 #include <commoncontrols.h>
 #include <shellapi.h>
@@ -4108,8 +4111,7 @@ void UpdateTabStrip() {
         it.pszText = t.data();
         TabCtrl_InsertItem(g_tabBar, (int)i, &it);
     }
-    it.pszText = (LPWSTR)L"  +  ";  // dernier faux onglet : en ouvrir un nouveau
-    TabCtrl_InsertItem(g_tabBar, (int)g_tabList.size(), &it);
+    // (le bouton « + » est dessiné par la barre elle-même : TSN_NEW)
     TabCtrl_SetCurSel(g_tabBar, (int)g_tab);
     SendMessageW(g_tabBar, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_tabBar, nullptr, TRUE);
@@ -5683,11 +5685,12 @@ void UpdateGitButton() {
     SIZE sz{};
     if (HDC dc = GetDC(g_cmdBar)) {
         HGDIOBJ old = SelectObject(dc, g_font);
-        GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &sz);
+        // Pastille dessinée (OnCmdBarDraw) : icône de branche + nom de la branche + ▾.
+        GetTextExtentPoint32W(dc, g_git.branch.c_str(), (int)g_git.branch.size(), &sz);
         SelectObject(dc, old);
         ReleaseDC(g_cmdBar, dc);
     }
-    bi.cx = (WORD)(sz.cx + S(18) + S(14));
+    bi.cx = (WORD)(sz.cx + S(10) + S(14) + S(6) + S(6) + S(10) + S(10) + S(4));
     SendMessageW(g_cmdBar, TB_SETBUTTONINFOW, CMD_GIT, (LPARAM)&bi);
 }
 
@@ -5827,8 +5830,107 @@ void CreateCommandBar(HWND parent) {
                                    CCS_NODIVIDER | CCS_NOPARENTALIGN,
                                0, 0, 0, 0, parent, (HMENU)(INT_PTR)ID_CMDBAR, g_inst, nullptr);
     SendMessageW(g_cmdBar, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
-    SendMessageW(g_cmdBar, TB_SETEXTENDEDSTYLE, 0, TBSTYLE_EX_DRAWDDARROWS | TBSTYLE_EX_HIDECLIPPEDBUTTONS);
-    SendMessageW(g_cmdBar, TB_SETIMAGELIST, 0, 0);  // texte seul
+    // Double tampon : les boutons sont entièrement dessinés par OnCmdBarDraw (NM_CUSTOMDRAW).
+    SendMessageW(g_cmdBar, TB_SETEXTENDEDSTYLE, 0,
+                 TBSTYLE_EX_DRAWDDARROWS | TBSTYLE_EX_HIDECLIPPEDBUTTONS | TBSTYLE_EX_DOUBLEBUFFER);
+    SendMessageW(g_cmdBar, TB_SETIMAGELIST, 0, 0);  // pas d'images : icônes dessinées (glyphs.h)
+    Theme_ApplyControl(g_cmdBar);
+}
+
+// Boutons à libellé visible ; les autres n'affichent que leur icône (le libellé reste
+// le nom du bouton pour les lecteurs d'écran, et l'info-bulle le détaille).
+bool CmdShowsText(int id) { return id == CMD_NEW || id == CMD_SORT || id == CMD_VIEW; }
+
+Glyph CmdGlyph(int id) {
+    switch (id) {
+        case CMD_NEW: return Glyph::Plus;
+        case CMD_CUT: return Glyph::Cut;
+        case CMD_COPY: return Glyph::Copy;
+        case CMD_PASTE: return Glyph::Paste;
+        case CMD_RENAME: return Glyph::Rename;
+        case CMD_DELETE: return Glyph::Delete;
+        case CMD_SORT: return Glyph::Sort;
+        case CMD_VIEW: return Glyph::ViewGrid;
+        case CMD_MORE: return Glyph::More;
+        case CMD_GIT: return Glyph::Branch;
+    }
+    return Glyph::None;
+}
+
+// Barre de commandes : dessin complet des boutons (survol, appuyé, grisé), séparateurs fins.
+LRESULT OnCmdBarDraw(NMTBCUSTOMDRAW* cd) {
+    const ThemeColors& t = Theme();
+    HDC dc = cd->nmcd.hdc;
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT:
+            Theme_Fill(dc, cd->nmcd.rc, t.toolbar);
+            return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+        case CDDS_POSTPAINT: {  // séparateurs (pas de notification par élément pour eux)
+            const int n = (int)SendMessageW(g_cmdBar, TB_BUTTONCOUNT, 0, 0);
+            for (int i = 0; i < n; ++i) {
+                TBBUTTON b{};
+                if (!SendMessageW(g_cmdBar, TB_GETBUTTON, i, (LPARAM)&b) || !(b.fsStyle & BTNS_SEP)) continue;
+                RECT r{};
+                if (!SendMessageW(g_cmdBar, TB_GETITEMRECT, i, (LPARAM)&r)) continue;
+                Theme_Fill(dc, r, t.toolbar);
+                const int x = (r.left + r.right) / 2;
+                const RECT line{x, r.top + S(5), x + 1, r.bottom - S(5)};
+                Theme_Fill(dc, line, t.border);
+            }
+            return CDRF_DODEFAULT;
+        }
+        case CDDS_ITEMPREPAINT: break;
+        default: return CDRF_DODEFAULT;
+    }
+    const int id = (int)cd->nmcd.dwItemSpec;
+    const UINT st = cd->nmcd.uItemState;
+    const bool disabled = (st & CDIS_DISABLED) != 0, hot = (st & CDIS_HOT) && !disabled,
+               down = (st & (CDIS_SELECTED | CDIS_CHECKED)) != 0;
+    RECT r = cd->nmcd.rc;
+    Theme_Fill(dc, r, t.toolbar);
+    RECT face{r.left + S(2), r.top, r.right - S(2), r.bottom};
+    const int radius = S(ThemeMetrics::kRadiusRow);
+    COLORREF fg = disabled ? t.textDisabled : t.text;
+    COLORREF iconColor = disabled ? t.textDisabled : t.text;
+    const wchar_t* label = nullptr;
+    std::wstring branch;
+    if (id == CMD_NEW) {  // bouton principal
+        const COLORREF fill = disabled ? Theme_Blend(t.accent, t.toolbar, 90)
+                                       : (down ? Theme_Blend(t.accent, t.toolbar, 200)
+                                               : (hot ? Theme_Blend(t.accentHi, t.accent, 70) : t.accent));
+        Theme_FillRound(dc, face, radius, fill);
+        fg = iconColor = disabled ? t.textDim : t.textHi;
+    } else if (id == CMD_GIT) {  // pastille de branche
+        const COLORREF fill = Theme_Blend(t.accent, t.toolbar, down ? 90 : (hot ? 60 : 26));
+        Theme_FillRound(dc, face, radius, fill, Theme_Blend(t.accent, t.toolbar, 77));
+        fg = iconColor = t.accentText;
+        branch = g_git.branch;
+    } else if (down || hot) {
+        Theme_FillRound(dc, face, radius, down ? t.borderStrong : t.hoverStrong);
+    }
+    for (const CmdButton& c : kCmdButtons)
+        if (c.id == id) label = c.text;
+    bool arrow = false;
+    for (const CmdButton& c : kCmdButtons)
+        if (c.id == id) arrow = c.dropdown && id != CMD_MORE;
+    const int icon = S(16);
+    const bool text = CmdShowsText(id) || id == CMD_GIT;
+    int x = text ? face.left + S(10) : (face.left + face.right - icon) / 2;
+    const int cy = (face.top + face.bottom) / 2;
+    if (!text && arrow) x -= S(5);
+    RECT ir{x, cy - icon / 2, x + icon, cy - icon / 2 + icon};
+    Glyph_Draw(dc, CmdGlyph(id), ir, iconColor, id == CMD_GIT ? S(14) : icon);
+    if (text) {
+        RECT tr{ir.right + S(6), face.top, face.right - (arrow ? S(20) : S(8)), face.bottom};
+        const std::wstring s = id == CMD_GIT ? branch : std::wstring(label ? label : L"");
+        Theme_Text(dc, s.c_str(), (int)s.size(), tr, fg, Theme_Font(ThemeFont::Ui, g_dpi),
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    if (arrow) {
+        RECT ar{face.right - S(18), cy - S(5), face.right - S(8), cy + S(5)};
+        Glyph_Draw(dc, Glyph::ChevronDown, ar, disabled ? t.textDisabled : (id == CMD_NEW ? fg : t.textDim), S(10));
+    }
+    return CDRF_SKIPDEFAULT;
 }
 
 // (Re)crée les boutons : leur largeur se calcule avec la police du moment.
@@ -5840,7 +5942,7 @@ void FillCommandBar() {
         TBBUTTON t{};
         if (!c.id) {
             t.fsStyle = BTNS_SEP;
-            t.iBitmap = S(8);
+            t.iBitmap = S(13);
         } else {
             t.iBitmap = I_IMAGENONE;
             t.idCommand = c.id;
@@ -5851,7 +5953,8 @@ void FillCommandBar() {
         b.push_back(t);
     }
     SendMessageW(g_cmdBar, TB_ADDBUTTONSW, b.size(), (LPARAM)b.data());
-    // Largeurs mesurées avec notre police (la mesure du contrôle tronque les libellés).
+    SendMessageW(g_cmdBar, TB_SETBUTTONSIZE, 0, MAKELONG(S(36), S(28)));  // hauteur 28 px
+    // Largeurs mesurées avec notre police : icône seule, ou icône + libellé (+ ▾).
     if (HDC dc = GetDC(g_cmdBar)) {
         HGDIOBJ old = SelectObject(dc, g_font);
         for (const CmdButton& c : kCmdButtons) {
@@ -5860,7 +5963,9 @@ void FillCommandBar() {
             GetTextExtentPoint32W(dc, c.text, (int)wcslen(c.text), &sz);
             TBBUTTONINFOW bi{sizeof bi};
             bi.dwMask = TBIF_SIZE;
-            bi.cx = (WORD)(sz.cx + S(18) + (c.dropdown ? S(14) : 0));
+            const bool arrow = c.dropdown && c.id != CMD_MORE;
+            bi.cx = CmdShowsText(c.id) ? (WORD)(S(4) + S(10) + S(16) + S(6) + sz.cx + (arrow ? S(20) : S(10)))
+                                       : (WORD)(S(36) + (arrow ? S(10) : 0));
             SendMessageW(g_cmdBar, TB_SETBUTTONINFOW, c.id, (LPARAM)&bi);
         }
         SelectObject(dc, old);
@@ -5892,7 +5997,7 @@ void UpdateCommandBar() {
 int CommandBarHeight() {
     if (!g_cmdBar) return 0;
     const DWORD sz = (DWORD)SendMessageW(g_cmdBar, TB_GETBUTTONSIZE, 0, 0);
-    return std::max<int>(HIWORD(sz), g_fontH + S(10));
+    return std::min<int>(std::max<int>(HIWORD(sz), S(28)), S(ThemeMetrics::kCmdBarHeight));
 }
 
 // Clic sur un bouton de la barre.
@@ -6606,6 +6711,283 @@ void ApplyImageList() {
     if (pick) NavPane_SetImageList(pick);
 }
 
+// ───────────────────── Haut de la fenêtre : barre de titre, navigation, commandes ─────────────────────
+//
+// La barre de titre native est retirée (WM_NCCALCSIZE) : les 40 px du haut de la zone client
+// tiennent les onglets (titlebar.cpp), l'icône et les boutons réduire / agrandir / fermer,
+// dessinés ici. WM_NCHITTEST rend à Windows ce qui relève du cadre : déplacement (HTCAPTION),
+// redimensionnement par le haut, Snap Layouts (HTMAXBUTTON), menu système (HTSYSMENU).
+// Les bandes du haut sont peintes en une fois dans un tampon (PaintChrome).
+
+struct Chrome {
+    RECT title{}, nav{}, cmd{};  // bandes (coordonnées client)
+    RECT icon{};
+    RECT caps[3]{};              // zones de clic : réduire, agrandir, fermer
+    RECT addr{}, search{};       // cadres des champs (le fil d'Ariane occupe celui de l'adresse)
+    RECT searchIcon{}, searchKbd{};
+    int capHot = -1, capPressed = -1;
+    bool ncTracking = false;
+    int extended = -1;  // hauteur du cadre DWM étendu (Acrylic), -1 : jamais posée
+    int width = -1;     // largeur de la dernière disposition
+    // Tampon de dessin des bandes
+    HDC mem = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    void* bits = nullptr;
+    int bw = 0, bh = 0;
+} g_chrome;
+
+HWND g_navHot = nullptr;  // bouton de navigation survolé
+
+constexpr int kCapHit[3] = {HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
+
+int CapIndex(WPARAM hit) {
+    for (int k = 0; k < 3; ++k)
+        if ((int)hit == kCapHit[k]) return k;
+    return -1;
+}
+
+bool HasCaption() { return !g_fullscreen && (GetWindowLongW(g_hwnd, GWL_STYLE) & WS_CAPTION); }
+
+void InvalidateCaps() {
+    RECT r{g_chrome.caps[0].left, 0, g_chrome.caps[2].right, g_chrome.title.bottom};
+    InvalidateRect(g_hwnd, &r, FALSE);
+}
+
+void InvalidateField(const RECT& f) {
+    RECT r = f;
+    InflateRect(&r, S(4), S(4));
+    InvalidateRect(g_hwnd, &r, FALSE);
+}
+
+// Dispose les bandes du haut ; renvoie l'ordonnée où commence le corps (volet, liste).
+template <class Place>
+int LayoutChrome(const RECT& rc, Place&& place) {
+    using namespace ThemeMetrics;
+    Chrome& c = g_chrome;
+    const int w = rc.right;
+    const int titleH = S(kTitleBarHeight), navH = S(kNavBarHeight), cmdH = S(kCmdBarHeight);
+    c.title = {0, 0, w, titleH};
+    // Boutons de la fenêtre, à droite.
+    const int capW = S(42), capRight = w - S(6);
+    for (int k = 0; k < 3; ++k)
+        c.caps[k] = HasCaption() ? RECT{capRight - (3 - k) * capW, 0, capRight - (2 - k) * capW, titleH} : RECT{};
+    c.icon = {S(6), 0, S(38), titleH};
+    // Onglets : entre l'icône et les boutons, en gardant une zone libre pour saisir la fenêtre.
+    const int tabX = c.icon.right;
+    const int tabRight = HasCaption() ? c.caps[0].left - S(36) : w - S(8);
+    place(g_tabBar, tabX, 0, std::max(0, tabRight - tabX), titleH);
+
+    // Barre de navigation : ← → ↑ ↻, adresse, recherche.
+    const int navY = titleH;
+    c.nav = {0, navY, w, navY + navH};
+    const int b = S(28), by = navY + (navH - b) / 2;
+    int x = S(8);
+    for (HWND h : {g_btnBack, g_btnFwd, g_btnUp, g_btnRefresh}) {
+        place(h, x, by, b, b);
+        x += b + S(2);
+    }
+    x += S(8);
+    const int fieldH = S(30), fy = navY + (navH - fieldH) / 2;
+    const int editH = g_fontH + S(2), ey = fy + (fieldH - editH) / 2;
+    const int searchW = std::min(S(280), std::max(0, w - x - S(10)) / 3);
+    const int sx = w - S(10) - searchW;
+    const int addrW = std::max(0, sx - S(8) - x);
+    c.addr = {x, fy, x + addrW, fy + fieldH};
+    place(g_crumbs, x, fy, addrW, fieldH);
+    place(g_addr, x + S(10), ey, std::max(0, addrW - S(20)), editH);
+    c.search = {sx, fy, sx + searchW, fy + fieldH};
+    c.searchIcon = {sx + S(8), fy, sx + S(26), fy + fieldH};
+    const int kbdW = S(54);
+    c.searchKbd = searchW >= S(170) ? RECT{c.search.right - S(6) - kbdW, fy + S(6), c.search.right - S(6), fy + fieldH - S(6)}
+                                    : RECT{};
+    const int ex = c.searchIcon.right + S(6);
+    const int eRight = (c.searchKbd.right ? c.searchKbd.left : c.search.right) - S(6);
+    place(g_searchBox, ex, ey, std::max(0, eRight - ex), editH);
+
+    // Barre de commandes.
+    const int cmdY = navY + navH;
+    c.cmd = {0, cmdY, w, cmdY + cmdH};
+    if (g_cmdBar) {
+        const int tbH = CommandBarHeight();
+        place(g_cmdBar, S(8), cmdY + (cmdH - tbH) / 2, std::max(0, w - S(16)), tbH);
+    }
+
+    // Translucidité : le cadre DWM s'étend sur la barre de titre (zones peintes avec alpha).
+    if (Chrome_Acrylic() && c.extended != titleH) {
+        c.extended = titleH;
+        const MARGINS mg{0, 0, titleH, 0};
+        DwmExtendFrameIntoClientArea(g_hwnd, &mg);
+    }
+    // Largeur changée : les boutons de droite et les cadres ont bougé.
+    if (c.width != w) {
+        c.width = w;
+        RECT band{0, 0, w, c.cmd.bottom};
+        InvalidateRect(g_hwnd, &band, FALSE);
+    }
+    return c.cmd.bottom;
+}
+
+void EnsureChromeBuffer(HDC target, int w, int h) {
+    Chrome& c = g_chrome;
+    if (c.mem && c.bw == w && c.bh == h) return;
+    if (c.mem) {
+        SelectObject(c.mem, c.oldBmp);
+        DeleteObject(c.bmp);
+        DeleteDC(c.mem);
+    }
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    c.mem = CreateCompatibleDC(target);
+    c.bmp = CreateDIBSection(target, &bi, DIB_RGB_COLORS, &c.bits, nullptr, 0);
+    c.oldBmp = SelectObject(c.mem, c.bmp);
+    c.bw = w;
+    c.bh = h;
+}
+
+// Cadre arrondi d'un champ ; focus : bordure accent et halo de 3 px.
+void PaintField(HDC dc, const RECT& f, bool focus) {
+    const ThemeColors& t = Theme();
+    const int r = S(ThemeMetrics::kRadiusField);
+    if (focus) {
+        RECT halo = f;
+        InflateRect(&halo, S(3), S(3));
+        Theme_FillRound(dc, halo, r + S(3), Theme_Blend(t.accent, t.window, 70));
+    }
+    Theme_FillRound(dc, f, r, t.field, focus ? t.accent : t.border);
+}
+
+void PaintChrome(HDC target, const RECT& paint) {
+    const ThemeColors& t = Theme();
+    Chrome& c = g_chrome;
+    RECT rc;
+    GetClientRect(g_hwnd, &rc);
+    const int w = std::max(1, (int)rc.right), h = std::max(1, (int)c.cmd.bottom);
+    if (paint.top < h) {
+        EnsureChromeBuffer(target, w, h);
+        HDC dc = c.mem;
+        // Barre de titre
+        Theme_Fill(dc, c.title, t.titlebar);
+        RECT line{0, c.title.bottom - 1, w, c.title.bottom};
+        Theme_Fill(dc, line, t.border);
+        Glyph_Draw(dc, Glyph::Lightning, c.icon, t.accentHi, S(16));
+        if (HasCaption()) {
+            const COLORREF base[3] = {t.capMin, t.capMax, t.capClose};
+            for (int k = 0; k < 3; ++k) {
+                const RECT& z = c.caps[k];
+                const int cx = (z.left + z.right) / 2, cy = (z.top + z.bottom) / 2;
+                const RECT pill{cx - S(17), cy - S(6), cx + S(17), cy + S(6)};
+                const bool hot = c.capHot == k, down = hot && c.capPressed == k;
+                COLORREF col = base[k];
+                if (k == 2 && hot) col = t.capCloseHover;
+                else if (hot) col = Theme_Blend(t.textHi, base[k], 40);
+                if (down) col = Theme_Blend(t.outline, col, 50);
+                Theme_FillRound(dc, pill, S(3), col);
+            }
+        }
+        // Barre de navigation
+        Theme_Fill(dc, c.nav, t.window);
+        const HWND focus = GetFocus();
+        if (IsWindowVisible(g_addr)) PaintField(dc, c.addr, focus == g_addr);  // sinon : le fil d'Ariane s'y dessine
+        PaintField(dc, c.search, focus == g_searchBox);
+        Glyph_Draw(dc, Glyph::Search, c.searchIcon, focus == g_searchBox ? t.accentHi : t.textDim, S(14));
+        if (c.searchKbd.right && focus != g_searchBox && GetWindowTextLengthW(g_searchBox) == 0) {
+            Theme_FillRound(dc, c.searchKbd, S(4), t.field, t.borderStrong);
+            Theme_Text(dc, L"Ctrl F", 6, c.searchKbd, t.textFaint, Theme_Font(ThemeFont::Small, g_dpi),
+                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        // Barre de commandes
+        Theme_Fill(dc, c.cmd, t.toolbar);
+        RECT sep{0, c.cmd.bottom - 1, w, c.cmd.bottom};
+        Theme_Fill(dc, sep, t.border);
+        if (Chrome_Acrylic()) Chrome_KeyAlpha(c.bits, w, std::min(h, (int)c.title.bottom), t.titlebar, kChromeAcrylicAlpha);
+        BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    }
+    if (paint.bottom > h) {  // corps : fond de la fenêtre entre les volets
+        RECT body{paint.left, std::max((int)paint.top, h), paint.right, paint.bottom};
+        Theme_Fill(target, body, t.window);
+    }
+}
+
+LRESULT ChromeHitTest(POINT pt) {
+    const Chrome& c = g_chrome;
+    if (!HasCaption() || pt.y >= c.title.bottom) return HTCLIENT;
+    if (!IsZoomed(g_hwnd) && pt.y < S(5)) {  // bord du haut : redimensionnement
+        if (pt.x < S(16)) return HTTOPLEFT;
+        if (pt.x >= c.title.right - S(16)) return HTTOPRIGHT;
+        return HTTOP;
+    }
+    for (int k = 0; k < 3; ++k)
+        if (PtInRect(&c.caps[k], pt)) return kCapHit[k];
+    if (PtInRect(&c.icon, pt)) return HTSYSMENU;
+    return HTCAPTION;
+}
+
+void SetCapHot(int k) {
+    if (k == g_chrome.capHot) return;
+    g_chrome.capHot = k;
+    InvalidateCaps();
+}
+
+// Boutons ← → ↑ ↻ : dessinés (owner-draw), survol suivi par sous-classement.
+LRESULT CALLBACK NavButtonProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_MOUSEMOVE:
+            if (g_navHot != h) {
+                if (HWND old = g_navHot) InvalidateRect(old, nullptr, FALSE);
+                g_navHot = h;
+                InvalidateRect(h, nullptr, FALSE);
+                TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0};
+                TrackMouseEvent(&t);
+            }
+            break;
+        case WM_MOUSELEAVE:
+            if (g_navHot == h) {
+                g_navHot = nullptr;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            break;
+        case WM_ERASEBKGND: return 1;
+        case WM_NCDESTROY:
+            if (g_navHot == h) g_navHot = nullptr;
+            RemoveWindowSubclass(h, NavButtonProc, 1);
+            break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+bool DrawNavButton(const DRAWITEMSTRUCT* d) {
+    Glyph g = Glyph::None;
+    if (d->hwndItem == g_btnBack) g = Glyph::Back;
+    else if (d->hwndItem == g_btnFwd) g = Glyph::Forward;
+    else if (d->hwndItem == g_btnUp) g = Glyph::Up;
+    else if (d->hwndItem == g_btnRefresh) g = Glyph::Refresh;
+    else return false;
+    const ThemeColors& t = Theme();
+    const RECT& r = d->rcItem;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    HDC dc = CreateCompatibleDC(d->hDC);  // double tampon (28 × 28 px)
+    HBITMAP bmp = CreateCompatibleBitmap(d->hDC, std::max(1, w), std::max(1, h));
+    HGDIOBJ old = SelectObject(dc, bmp);
+    const RECT box{0, 0, w, h};
+    Theme_Fill(dc, box, t.window);
+    const bool disabled = (d->itemState & ODS_DISABLED) != 0;
+    const bool down = (d->itemState & ODS_SELECTED) != 0;
+    const int radius = S(ThemeMetrics::kRadiusRow);
+    if (!disabled && (down || g_navHot == d->hwndItem)) Theme_FillRound(dc, box, radius, down ? t.borderStrong : t.hoverStrong);
+    if ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) Theme_FrameRound(dc, box, radius, t.accent);
+    Glyph_Draw(dc, g, box, disabled ? t.textDisabled : (g_navHot == d->hwndItem ? t.textHi : t.textMid), S(16));
+    BitBlt(d->hDC, r.left, r.top, w, h, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    return true;
+}
+
 void Layout() {
     RECT rc;
     GetClientRect(g_hwnd, &rc);
@@ -6618,35 +7000,13 @@ void Layout() {
     RECT rs;
     GetWindowRect(g_status, &rs);
     const int statusH = rs.bottom - rs.top;
-    const int m = S(6), bw = S(34);
-    const int editH = g_fontH + S(10);  // texte centré verticalement
-    const int h = std::max(S(30), editH);
     // Un seul lot de déplacements : un repaint au lieu d'un par contrôle.
     HDWP dwp = BeginDeferWindowPos(16);
     auto place = [&](HWND w, int x, int y, int cx, int cy) {
         if (dwp) dwp = DeferWindowPos(dwp, w, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
         else MoveWindow(w, x, y, cx, cy, TRUE);
     };
-    // Onglets tout en haut, sur toute la largeur.
-    const int tabH = g_fontH + S(12);
-    place(g_tabBar, 0, S(2), rc.right, tabH);
-    const int y0 = S(2) + tabH + S(2);
-    int x = m;
-    for (HWND b : {g_btnBack, g_btnFwd, g_btnUp}) {
-        place(b, x, y0, bw, h);
-        x += bw + S(2);
-    }
-    x += S(4);
-    const int searchW = std::min(S(260), std::max(0, (int)rc.right - x - m) / 3);
-    const int addrW = std::max(0, (int)rc.right - x - m - searchW - S(6) - bw - S(2));
-    place(g_addr, x, y0 + (h - editH) / 2, addrW, editH);
-    place(g_crumbs, x, y0 + (h - editH) / 2, addrW, editH);  // même place
-    place(g_btnRefresh, x + addrW + S(2), y0, bw, h);  // Actualiser, à droite de l'adresse comme l'Explorateur
-    place(g_searchBox, (int)rc.right - m - searchW, y0 + (h - editH) / 2, searchW, editH);
-    // Barre de commandes sous l'adresse.
-    const int cmdY = y0 + h + S(3), cmdH = CommandBarHeight();
-    if (g_cmdBar) place(g_cmdBar, m, cmdY, std::max(0, (int)rc.right - 2 * m), cmdH);
-    const int top = cmdY + cmdH + S(3);
+    const int top = LayoutChrome(rc, place);
     int bodyH = std::max(0, (int)rc.bottom - top - statusH);
     if (g_term && Term_Shown()) {  // terminal intégré : en bas, sur toute la largeur
         const int termH = std::min(std::max(S(120), bodyH * 3 / 10), std::max(0, bodyH - S(120)));
@@ -6701,22 +7061,26 @@ void WarmUpShell() {
 }
 
 void CreateChildren(HWND hwnd) {
+    // Boutons icône dessinés (WM_DRAWITEM) ; le texte reste leur nom pour les lecteurs d'écran.
     auto btn = [&](const wchar_t* t, int id) {
-        return CreateWindowExW(0, WC_BUTTONW, t, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
-                               (HMENU)(INT_PTR)id, g_inst, nullptr);
+        HWND b = CreateWindowExW(0, WC_BUTTONW, t, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
+                                 (HMENU)(INT_PTR)id, g_inst, nullptr);
+        SetWindowSubclass(b, NavButtonProc, 1, 0);
+        return b;
     };
-    g_tabBar = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_FOCUSNEVER, 0, 0, 0,
-                               0, hwnd, (HMENU)ID_TABS, g_inst, nullptr);
-    g_btnBack = btn(L"←", ID_BACK);
-    g_btnFwd = btn(L"→", ID_FWD);
-    g_btnUp = btn(L"↑", ID_UP);
-    g_btnRefresh = btn(L"↻", ID_REFRESH);
+    g_tabBar = TabStrip_Create(hwnd, ID_TABS);  // onglets dessinés, dans la barre de titre
+    g_btnBack = btn(L"Précédent", ID_BACK);
+    g_btnFwd = btn(L"Suivant", ID_FWD);
+    g_btnUp = btn(L"Dossier parent", ID_UP);
+    g_btnRefresh = btn(L"Actualiser", ID_REFRESH);
     CreateCommandBar(hwnd);
     FileOps_SetVerify(RegDword(L"Software\\FastExplorer", L"VerifyCopies", 0) != 0);
 
     // Zone de saisie cachée : le fil d'Ariane occupe sa place, sauf pendant la saisie.
-    g_addr = CreateWindowExW(WS_EX_CLIENTEDGE, WC_EDITW, L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
+    // Sans bordure : le cadre arrondi est peint par la fenêtre (PaintChrome), fond via WM_CTLCOLOREDIT.
+    g_addr = CreateWindowExW(0, WC_EDITW, L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                              (HMENU)ID_ADDR, g_inst, nullptr);
+    Theme_ApplyControl(g_addr, ThemeCtl::Edit);
     // Suggestions de dossiers pendant la frappe (énumérées par le Shell sur son propre thread).
     SHAutoComplete(g_addr, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOAPPEND_FORCE_OFF);
     CrumbHost crumbs;
@@ -6747,9 +7111,10 @@ void CreateChildren(HWND hwnd) {
         return r;
     };
     g_crumbs = Crumbs_Create(hwnd, ID_CRUMBS, std::move(crumbs));
-    g_searchBox = CreateWindowExW(WS_EX_CLIENTEDGE, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0,
+    g_searchBox = CreateWindowExW(0, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0,
                                   0, 0, hwnd, (HMENU)ID_SEARCH, g_inst, nullptr);
-    Edit_SetCueBannerTextFocused(g_searchBox, L"Filtrer, Entrée : rechercher (Ctrl+F)", TRUE);
+    Theme_ApplyControl(g_searchBox, ThemeCtl::Edit);
+    Edit_SetCueBannerTextFocused(g_searchBox, L"Filtrer, Entrée : rechercher", TRUE);  // pastille « Ctrl F » à droite
     AttachSearchHistory();
 
     for (int k = 0; k < 2; ++k) {  // la seconde ne sert qu'en double panneau
@@ -6795,12 +7160,88 @@ void CreateChildren(HWND hwnd) {
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (LRESULT lr = 0; ShellMenu_HandleMessage(msg, wp, lp, &lr)) return lr;
     switch (msg) {
+        // ── Barre de titre personnalisée ──
+        case WM_NCCALCSIZE:
+            if (wp && (GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION)) {
+                // Bords gauche / droit / bas de Windows (redimensionnement), mais pas de légende en haut.
+                auto* p = (NCCALCSIZE_PARAMS*)lp;
+                const LONG top = p->rgrc[0].top;
+                DefWindowProcW(hwnd, msg, wp, lp);
+                p->rgrc[0].top = top;
+                if (IsZoomed(hwnd)) {  // agrandie : la fenêtre déborde de l'écran de l'épaisseur du cadre
+                    const UINT dpi = GetDpiForWindow(hwnd);
+                    p->rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                }
+                return 0;
+            }
+            break;
+        case WM_NCHITTEST: {
+            const LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
+            if (hit != HTCLIENT || !g_tabBar) return hit;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            return ChromeHitTest(pt);
+        }
+        case WM_NCMOUSEMOVE:
+            SetCapHot(CapIndex(wp));
+            if (!g_chrome.ncTracking) {
+                TRACKMOUSEEVENT t{sizeof t, TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+                g_chrome.ncTracking = TrackMouseEvent(&t) != FALSE;
+            }
+            break;
+        case WM_NCMOUSELEAVE:
+            g_chrome.ncTracking = false;
+            g_chrome.capPressed = -1;
+            SetCapHot(-1);
+            break;
+        case WM_NCLBUTTONDOWN:
+        case WM_NCLBUTTONDBLCLK:
+            if (const int k = CapIndex(wp); k >= 0) {  // nos boutons : pas de boutons classiques dessinés par Windows
+                g_chrome.capPressed = k;
+                InvalidateCaps();
+                return 0;
+            }
+            break;
+        case WM_NCLBUTTONUP:
+            if (const int k = CapIndex(wp); k >= 0) {
+                const bool same = g_chrome.capPressed == k;
+                g_chrome.capPressed = -1;
+                InvalidateCaps();
+                if (same) {
+                    const WPARAM sc = k == 0 ? SC_MINIMIZE : k == 2 ? SC_CLOSE : (IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE);
+                    PostMessageW(hwnd, WM_SYSCOMMAND, sc, 0);
+                }
+                return 0;
+            }
+            g_chrome.capPressed = -1;
+            break;
+        case WM_ERASEBKGND: return 1;  // tout est peint dans WM_PAINT (double tampon)
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            PaintChrome(dc, ps.rcPaint);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLOREDIT:
+            if ((HWND)lp == g_addr || (HWND)lp == g_searchBox) {
+                SetTextColor((HDC)wp, Theme().textHi);
+                SetBkColor((HDC)wp, Theme().field);
+                return (LRESULT)Theme_Brush(Theme().field);
+            }
+            break;
+        case WM_DRAWITEM:
+            if (wp && ((const DRAWITEMSTRUCT*)lp)->CtlType == ODT_BUTTON && DrawNavButton((const DRAWITEMSTRUCT*)lp))
+                return TRUE;
+            break;
         case WM_CREATE:
             g_hwnd = hwnd;
             g_dpi = GetDpiForWindow(hwnd);
-            Theme_ApplyWindow(hwnd);
+            Theme_ApplyWindow(hwnd, Chrome_Acrylic());
             g_prefs = ReadViewPrefs();
             CreateChildren(hwnd);
+            // Barre de titre native retirée (WM_NCCALCSIZE) : le cadre est recalculé.
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             NavPane_SetViewPrefs(g_prefs);
             Icons_Start(hwnd, WM_APP_ICON);
             Thumbs_Start(hwnd, WM_APP_THUMB);
@@ -7040,9 +7481,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (LOWORD(wp) != CMD_RENAME) SetFocus(g_list);
                     return 0;
                 case ID_ADDR:
+                    if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS) InvalidateField(g_chrome.addr);  // halo de focus
                     if (HIWORD(wp) == EN_KILLFOCUS) EndAddressEdit();
                     return 0;
                 case ID_SEARCH:  // recherche lancée après une courte pause dans la frappe
+                    if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS || HIWORD(wp) == EN_CHANGE)
+                        InvalidateField(g_chrome.search);  // halo, pastille « Ctrl F »
                     if (HIWORD(wp) == EN_CHANGE && !g_searchSync) ApplyFilter();
                     return 0;
             }
@@ -7060,6 +7504,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     PostMessageW(hwnd, WM_APP_CMDMENU, id, 0);  // après le relâchement du bouton
                     return TBDDRET_DEFAULT;
                 }
+                if (hdr->code == NM_CUSTOMDRAW) return OnCmdBarDraw((NMTBCUSTOMDRAW*)lp);
                 if (hdr->code == TBN_GETINFOTIPW) {
                     auto* tip = (NMTBGETINFOTIPW*)lp;
                     if (const wchar_t* s = CommandTip(tip->iItem); s && tip->pszText && tip->cchTextMax > 0)
@@ -7069,6 +7514,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (hdr->hwndFrom == g_tabBar) {
+                if (hdr->code == TSN_NEW) {  // bouton +
+                    NewTab(L"", true);
+                    SetFocus(g_list);
+                    return 0;
+                }
+                if (hdr->code == TSN_CLOSE) {  // bouton ×
+                    if (const int i = ((NMTABSTRIP*)lp)->item; i >= 0) CloseTab((size_t)i);
+                    return 0;
+                }
+                if (hdr->code == TSN_OVERFLOW) {  // trop d'onglets : liste complète
+                    std::vector<MenuExtra> items;
+                    for (size_t i = 0; i < g_tabList.size(); ++i)
+                        items.push_back({MenuText(TabText(g_tabList[i])), [i] { SwitchTab(i); SetFocus(g_list); }, false, i == g_tab});
+                    ShowOwnMenu(items, ((NMTABSTRIP*)lp)->pt, TPM_LEFTALIGN | TPM_TOPALIGN);
+                    return 0;
+                }
                 if (hdr->code == TCN_SELCHANGE) {
                     const int sel = TabCtrl_GetCurSel(g_tabBar);
                     if (sel >= (int)g_tabList.size()) NewTab(L"", true);  // « + »

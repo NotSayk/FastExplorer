@@ -1,7 +1,9 @@
 #include "crumbs.h"
 #include "shellns.h"
 
+#include "glyphs.h"
 #include "navpane.h"
+#include "theme.h"
 
 #include <windowsx.h>
 
@@ -100,6 +102,15 @@ int FontHeight(HDC dc) {
     return std::max(8, (int)tm.tmHeight);
 }
 
+UINT Dpi() { return g_wnd ? GetDpiForWindow(g_wnd) : 96; }
+int Px(int v) { return MulDiv(v, (int)Dpi(), 96); }
+HFONT TextFont() { return g_font ? g_font : Theme_Font(ThemeFont::Ui, Dpi()); }
+HFONT CurrentFont() { return Theme_Font(ThemeFont::UiBold, Dpi()); }  // segment du dossier ouvert
+
+// Champ : icône de l'emplacement à gauche, rappel « F4 » à droite.
+int LeftInset() { return Px(30); }
+int RightInset() { return Px(34); }
+
 // Place les segments de droite à gauche : les derniers (les plus proches du
 // dossier ouvert) restent visibles, les premiers passent dans le menu « « ».
 void LayoutParts() {
@@ -109,12 +120,13 @@ void LayoutParts() {
     RECT rc;
     GetClientRect(g_wnd, &rc);
     HDC dc = GetDC(g_wnd);
-    HGDIOBJ old = SelectObject(dc, g_font ? g_font : GetStockObject(DEFAULT_GUI_FONT));
+    HGDIOBJ old = SelectObject(dc, TextFont());
     const int fh = FontHeight(dc);
-    const int pad = fh / 2, chev = fh, over = fh + fh / 2;
+    const int pad = Px(7), chev = Px(16), over = Px(20);
     std::vector<int> textW(g_crumbs.size());
     int total = 0;
     for (size_t i = 0; i < g_crumbs.size(); ++i) {
+        if (i + 1 == g_crumbs.size()) SelectObject(dc, CurrentFont());
         SIZE sz{};
         GetTextExtentPoint32W(dc, g_crumbs[i].text.c_str(), (int)g_crumbs[i].text.size(), &sz);
         textW[i] = sz.cx + 2 * pad;
@@ -123,7 +135,8 @@ void LayoutParts() {
     SelectObject(dc, old);
     ReleaseDC(g_wnd, dc);
 
-    const int avail = std::max(0, (int)rc.right - fh * 2);  // garde une marge cliquable pour la saisie
+    // garde une marge cliquable pour la saisie
+    const int avail = std::max(0, (int)rc.right - LeftInset() - RightInset() - fh * 2);
     int first = 0;
     total += over;  // chevron de gauche : emplacements racines (et segments masqués)
     while (first + 1 < (int)g_crumbs.size() && total > avail) {
@@ -131,13 +144,14 @@ void LayoutParts() {
         ++first;
     }
     g_firstShown = first;
-    int x = 0;
-    g_hits.push_back({{x, 0, x + over, rc.bottom}, Part::Overflow, -1});
+    const int y0 = Px(3), y1 = std::max(y0, (int)rc.bottom - Px(3));
+    int x = LeftInset();
+    g_hits.push_back({{x, y0, x + over, y1}, Part::Overflow, -1});
     x += over;
     for (int i = first; i < (int)g_crumbs.size(); ++i) {
-        g_hits.push_back({{x, 0, x + textW[i], rc.bottom}, Part::Text, i});
+        g_hits.push_back({{x, y0, x + textW[i], y1}, Part::Text, i});
         x += textW[i];
-        g_hits.push_back({{x, 0, x + chev, rc.bottom}, Part::Chevron, i});
+        g_hits.push_back({{x, y0, x + chev, y1}, Part::Chevron, i});
         x += chev;
     }
 }
@@ -149,65 +163,82 @@ int HitTest(POINT pt) {
 }
 
 void Chevron(HDC dc, const RECT& r, bool down, COLORREF color) {
-    const int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
-    const int s = std::max(2, (int)(r.right - r.left) / 5);
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, s / 3), color);
-    HGDIOBJ old = SelectObject(dc, pen);
-    if (down) {
-        POINT p[3] = {{cx - s, cy - s / 2}, {cx, cy + s / 2}, {cx + s, cy - s / 2}};
-        Polyline(dc, p, 3);
-    } else {
-        POINT p[3] = {{cx - s / 2, cy - s}, {cx + s / 2, cy}, {cx - s / 2, cy + s}};
-        Polyline(dc, p, 3);
-    }
-    SelectObject(dc, old);
-    DeleteObject(pen);
+    Glyph_Draw(dc, down ? Glyph::ChevronDown : Glyph::ChevronRight, r, color, Px(10));
+}
+
+// Icône de l'emplacement affiché (lecteur, réseau, corbeille…).
+Glyph PlaceGlyph() {
+    if (g_path == L"::bin") return Glyph::Trash;
+    if (g_path == L"::home") return Glyph::Home;
+    if (g_path == L"::net" || (g_path.size() > 1 && g_path[0] == L'\\' && g_path[1] == L'\\')) return Glyph::Network;
+    if (g_path.size() >= 2 && g_path[1] == L':') return Glyph::Drive;
+    if (g_path.empty()) return Glyph::Desktop;  // Ce PC
+    return Glyph::Folder;
+}
+
+// Tampon de dessin gardé d'une peinture à l'autre (recréé si la taille change).
+HDC g_mem = nullptr;
+HBITMAP g_bmp = nullptr;
+HGDIOBJ g_oldBmp = nullptr;
+int g_bw = 0, g_bh = 0;
+
+void FreeBuffer() {
+    if (!g_mem) return;
+    SelectObject(g_mem, g_oldBmp);
+    DeleteObject(g_bmp);
+    DeleteDC(g_mem);
+    g_mem = nullptr;
+    g_bw = g_bh = 0;
 }
 
 void Paint(HDC target, const RECT& rc) {
     // Dessin hors écran : pas de scintillement au survol.
-    HDC dc = CreateCompatibleDC(target);
-    HBITMAP bmp = CreateCompatibleBitmap(target, std::max(1, (int)rc.right), std::max(1, (int)rc.bottom));
-    HGDIOBJ oldBmp = SelectObject(dc, bmp);
-    FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
-    HGDIOBJ oldFont = SelectObject(dc, g_font ? g_font : GetStockObject(DEFAULT_GUI_FONT));
-    SetBkMode(dc, TRANSPARENT);
-    const COLORREF text = GetSysColor(COLOR_WINDOWTEXT), gray = GetSysColor(COLOR_GRAYTEXT);
+    const int w = std::max(1, (int)rc.right), hh = std::max(1, (int)rc.bottom);
+    if (!g_mem || g_bw != w || g_bh != hh) {
+        FreeBuffer();
+        g_mem = CreateCompatibleDC(target);
+        g_bmp = CreateCompatibleBitmap(target, w, hh);
+        g_oldBmp = SelectObject(g_mem, g_bmp);
+        g_bw = w;
+        g_bh = hh;
+    }
+    HDC dc = g_mem;
+    const ThemeColors& t = Theme();
+    // Fond de la barre de navigation autour du champ arrondi.
+    Theme_Fill(dc, rc, t.window);
+    Theme_FillRound(dc, rc, Px(ThemeMetrics::kRadiusField), t.field, t.border);
+    const int cy = (int)rc.bottom / 2;
+    const RECT icon{Px(9), cy - Px(8), Px(25), cy + Px(8)};
+    Glyph_Draw(dc, PlaceGlyph(), icon, t.textMid, Px(15));
+    const RECT f4{(int)rc.right - RightInset(), 0, (int)rc.right - Px(8), (int)rc.bottom};
+    Theme_Text(dc, L"F4", 2, f4, t.textFaint, Theme_Font(ThemeFont::Small, Dpi()), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    const int radius = Px(4);
     for (size_t i = 0; i < g_hits.size(); ++i) {
         const Hit& h = g_hits[i];
-        RECT r = h.rc;
-        InflateRect(&r, 0, -1);
         if ((int)i == g_pressed || (int)i == g_hot || (int)i == g_dropHot) {
-            HBRUSH b = CreateSolidBrush((int)i == g_pressed || (int)i == g_dropHot ? RGB(204, 232, 255) : RGB(229, 243, 255));
-            FillRect(dc, &r, b);
-            DeleteObject(b);
+            const bool strong = (int)i == g_pressed || (int)i == g_dropHot;
+            Theme_FillRound(dc, h.rc, radius, strong ? Theme_Blend(t.accent, t.field, 80) : t.hoverStrong);
         }
         switch (h.part) {
             case Part::Text: {
-                SetTextColor(dc, text);
-                RECT t = h.rc;
-                DrawTextW(dc, g_crumbs[h.index].text.c_str(), (int)g_crumbs[h.index].text.size(), &t,
-                          DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                const bool current = h.index + 1 == (int)g_crumbs.size();
+                Theme_Text(dc, g_crumbs[h.index].text.c_str(), (int)g_crumbs[h.index].text.size(), h.rc,
+                           current ? t.textHi : t.text, current ? CurrentFont() : TextFont(),
+                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 break;
             }
-            case Part::Chevron: Chevron(dc, h.rc, (int)i == g_pressed, gray); break;
+            case Part::Chevron: Chevron(dc, h.rc, (int)i == g_pressed, t.textFaint); break;
             case Part::Overflow: {
                 if (!g_firstShown) {  // rien de masqué : chevron des emplacements racines
-                    Chevron(dc, h.rc, (int)i == g_pressed, gray);
+                    Chevron(dc, h.rc, (int)i == g_pressed, t.textFaint);
                     break;
                 }
-                SetTextColor(dc, gray);
-                RECT t = h.rc;
-                DrawTextW(dc, L"«", 1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                Theme_Text(dc, L"«", 1, h.rc, t.textDim, TextFont(), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 break;
             }
         }
     }
-    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, oldFont);
-    SelectObject(dc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    BitBlt(target, 0, 0, w, hh, dc, 0, 0, SRCCOPY);
 }
 
 std::wstring MenuText(const std::wstring& s) {  // « & » s'afficherait comme un raccourci
@@ -383,7 +414,10 @@ LRESULT CALLBACK CrumbsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return ((LRESULT)h.part << 40) | ((LRESULT)(h.index & 0xFF) << 32) |
                    ((LRESULT)((h.rc.left + h.rc.right) / 2) << 16) | (LRESULT)((h.rc.top + h.rc.bottom) / 2);
         }
-        case WM_DESTROY: g_wnd = nullptr; return 0;
+        case WM_DESTROY:
+            FreeBuffer();
+            g_wnd = nullptr;
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -401,7 +435,7 @@ HWND Crumbs_Create(HWND parent, UINT id, CrumbHost host) {
         wc.lpszClassName = L"FastExplorerCrumbs";
         registered = RegisterClassExW(&wc) != 0;
     }
-    g_wnd = CreateWindowExW(WS_EX_CLIENTEDGE, L"FastExplorerCrumbs", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, parent,
+    g_wnd = CreateWindowExW(0, L"FastExplorerCrumbs", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, parent,
                             (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
     Crumbs_SetPath(L"");
     return g_wnd;
