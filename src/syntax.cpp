@@ -1,5 +1,7 @@
 #include "syntax.h"
 
+#include "theme.h"
+
 #include <cwctype>
 #include <string_view>
 #include <unordered_set>
@@ -349,11 +351,14 @@ std::vector<SynSpan> Syntax_Spans(const std::wstring& t, const wchar_t* ext) {
 }
 
 std::string Syntax_Rtf(const std::wstring& text, const std::vector<SynSpan>& spans) {
-    // Couleurs dans l'ordre de SynKind (1 = texte).
-    std::string r =
-        "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0\\fmodern Consolas;}}"
-        "{\\colortbl ;\\red30\\green30\\blue30;\\red0\\green0\\blue205;\\red163\\green21\\blue21;\\red0\\green128\\blue0;"
-        "\\red9\\green134\\blue88;\\red128\\green0\\blue128;\\red128\\green0\\blue0;}\\f0\\cf1 ";
+    // Table des couleurs dans l'ordre de SynKind (\cf1 = texte) : jetons syn* du thème.
+    const ThemeColors& th = Theme();
+    const COLORREF table[] = {th.text, th.synKeyword, th.synString, th.synComment, th.synNumber, th.synPreproc, th.synType};
+    std::string r = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0\\fmodern Consolas;}}{\\colortbl ;";
+    for (const COLORREF c : table)
+        r += "\\red" + std::to_string(GetRValue(c)) + "\\green" + std::to_string(GetGValue(c)) + "\\blue" +
+             std::to_string(GetBValue(c)) + ";";
+    r += "}\\f0\\cf1 ";
     r.reserve(r.size() + text.size() * 11 / 10 + spans.size() * 10);
     auto put = [&](size_t s, size_t e) {
         for (size_t i = s; i < e; ++i) {

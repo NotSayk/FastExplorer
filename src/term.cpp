@@ -1,5 +1,8 @@
 #include "term.h"
 
+#include "glyphs.h"
+#include "theme.h"
+
 #include <commctrl.h>
 
 #include <algorithm>
@@ -24,8 +27,7 @@ struct Shared {
 
 struct Terminal {
     HWND wnd = nullptr, out = nullptr, prompt = nullptr, input = nullptr;
-    HFONT font = nullptr;
-    HBRUSH bg = nullptr;
+    HFONT font = nullptr;  // police Code du thème (en cache, jamais détruite ici)
     HANDLE job = nullptr, process = nullptr, stdinW = nullptr;
     std::shared_ptr<Shared> shared;
     std::wstring pending;   // sortie reçue en partie (marqueur coupé)
@@ -38,7 +40,20 @@ struct Terminal {
     bool shown = false;
 } g;
 
-const COLORREF kBack = RGB(12, 12, 12), kFore = RGB(220, 220, 220), kPromptFore = RGB(110, 190, 255);
+// Mesures (px à 96 ppp) : en-tête, marge, ligne de saisie.
+constexpr int kHeaderH = 30, kPad = 8, kInputH = 30;
+
+int Px(int v) { return MulDiv(v, g.wnd ? (int)GetDpiForWindow(g.wnd) : 96, 96); }
+// « Blanc x % » posé sur le fond du terminal (textHi tient lieu de blanc : aucune couleur en dur).
+COLORREF White(int pct) { return Theme_Blend(Theme().textHi, Theme().code, pct * 255 / 100); }
+COLORREF InputFill() { return White(3); }
+
+// Cadre de la ligne de saisie (coordonnées du volet).
+RECT InputFrame() {
+    RECT rc;
+    GetClientRect(g.wnd, &rc);
+    return {Px(kPad), rc.bottom - Px(kPad) - Px(kInputH), rc.right - Px(kPad), rc.bottom - Px(kPad)};
+}
 
 std::string Utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -75,8 +90,65 @@ void Append(const std::wstring& raw) {
 
 void SetPrompt() {
     const std::wstring p = L"PS " + g.location + L">";
+    wchar_t cur[1024] = {};
+    GetWindowTextW(g.prompt, cur, 1024);
+    if (p == cur) return;
     SetWindowTextW(g.prompt, p.c_str());
     SendMessageW(g.wnd, WM_SIZE, 0, 0);
+    InvalidateRect(g.prompt, nullptr, FALSE);
+}
+
+// Invite dessinée en deux couleurs : « PS » et « > » en accent, le chemin en `visited`.
+void DrawPrompt(const DRAWITEMSTRUCT& di) {
+    const ThemeColors& t = Theme();
+    HDC dc = di.hDC;
+    const RECT r = di.rcItem;
+    Theme_Fill(dc, r, InputFill());
+    HGDIOBJ old = SelectObject(dc, g.font ? g.font : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT);
+    SIZE hs{}, ts{};
+    GetTextExtentPoint32W(dc, L"PS ", 3, &hs);
+    GetTextExtentPoint32W(dc, L">", 1, &ts);
+    const UINT fl = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    RECT h = r;
+    SetTextColor(dc, t.accentHi);
+    DrawTextW(dc, L"PS ", 3, &h, fl);
+    std::wstring path = g.location;
+    RECT p{r.left + hs.cx, r.top, std::max<LONG>(r.left + hs.cx, r.right - ts.cx), r.bottom};
+    RECT used = p;  // largeur réelle du chemin, une fois abrégé
+    DrawTextW(dc, path.data(), (int)path.size(), &used, fl | DT_PATH_ELLIPSIS | DT_CALCRECT);
+    SetTextColor(dc, t.visited);
+    DrawTextW(dc, path.data(), (int)path.size(), &p, fl | DT_PATH_ELLIPSIS);
+    RECT e{std::min(used.right, p.right), r.top, r.right, r.bottom};
+    SetTextColor(dc, t.accentHi);
+    DrawTextW(dc, L">", 1, &e, fl);
+    SelectObject(dc, old);
+}
+
+// En-tête (glyphe, titre, rappel) puis cadre arrondi de la saisie.
+void Paint(HDC dc) {
+    const ThemeColors& t = Theme();
+    const UINT dpi = GetDpiForWindow(g.wnd);
+    RECT rc;
+    GetClientRect(g.wnd, &rc);
+    Theme_Fill(dc, rc, t.code);
+    Theme_Fill(dc, RECT{0, 0, rc.right, 1}, t.border);  // séparation d'avec la liste
+    const int hh = Px(kHeaderH);
+    Theme_Fill(dc, RECT{0, hh - 1, rc.right, hh}, t.border);
+    const RECT gl{Px(kPad + 2), 0, Px(kPad + 2) + Px(16), hh};
+    Glyph_Draw(dc, Glyph::Terminal, gl, t.accentText, Px(16));
+    RECT tx{gl.right + Px(8), 0, rc.right - Px(kPad), hh};
+    HFONT bold = Theme_Font(ThemeFont::UiBold, dpi), small = Theme_Font(ThemeFont::Small, dpi);
+    const wchar_t* title = L"Terminal";
+    Theme_Text(dc, title, -1, tx, t.textDim, bold, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    HGDIOBJ old = SelectObject(dc, bold);
+    SIZE ts{};
+    GetTextExtentPoint32W(dc, title, (int)wcslen(title), &ts);
+    SelectObject(dc, old);
+    tx.left += ts.cx + Px(10);
+    Theme_Text(dc, L"PowerShell · suit le dossier affiché", -1, tx, t.textFaint, small,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    Theme_FillRound(dc, InputFrame(), Px(ThemeMetrics::kRadiusRow), InputFill(), White(8));
 }
 
 void Send(const std::wstring& line, bool echo) {
@@ -338,34 +410,39 @@ LRESULT CALLBACK TermProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             HGDIOBJ old = SelectObject(dc, g.font ? g.font : GetStockObject(DEFAULT_GUI_FONT));
             TEXTMETRICW tm{};
             GetTextMetricsW(dc, &tm);
-            wchar_t p[1024] = {};
-            GetWindowTextW(g.prompt, p, 1024);
-            SIZE ps{};
-            GetTextExtentPoint32W(dc, p, (int)wcslen(p), &ps);
+            SIZE ps{}, loc{};
+            GetTextExtentPoint32W(dc, L"PS >", 4, &ps);
+            GetTextExtentPoint32W(dc, g.location.c_str(), (int)g.location.size(), &loc);
             SelectObject(dc, old);
             ReleaseDC(h, dc);
-            const int line = tm.tmHeight + 8, pad = 4;
-            const int promptW = std::min<int>(ps.cx + 6, (int)rc.right * 2 / 5);
-            const int topBorder = 2;
-            MoveWindow(g.out, pad, topBorder, std::max(0, (int)rc.right - 2 * pad), std::max(0, (int)rc.bottom - line - topBorder), TRUE);
-            MoveWindow(g.prompt, pad, rc.bottom - line, promptW, line, TRUE);
-            MoveWindow(g.input, pad + promptW, rc.bottom - line + 4, std::max(0, (int)rc.right - 2 * pad - promptW), line - 4, TRUE);
+            const RECT f = InputFrame();
+            const int inner = Px(10), fw = f.right - f.left;
+            const int promptW = std::min<int>(ps.cx + loc.cx + Px(8), fw * 2 / 5);
+            const int lineH = std::min<int>(tm.tmHeight + Px(2), f.bottom - f.top - 2);
+            const int ly = f.top + (f.bottom - f.top - lineH) / 2;
+            const int top = Px(kHeaderH) + Px(4);
+            MoveWindow(g.out, Px(kPad), top, std::max(0, (int)rc.right - 2 * Px(kPad)), std::max(0, (int)f.top - Px(6) - top),
+                       TRUE);
+            MoveWindow(g.prompt, f.left + inner, ly, promptW, lineH, TRUE);
+            MoveWindow(g.input, f.left + inner + promptW, ly, std::max(0, fw - 2 * inner - promptW), lineH, TRUE);
+            InvalidateRect(h, nullptr, TRUE);
             return 0;
         }
-        case WM_ERASEBKGND: {
-            RECT rc;
-            GetClientRect(h, &rc);
-            FillRect((HDC)wp, &rc, g.bg);
-            RECT top = rc;
-            top.bottom = 1;
-            FillRect((HDC)wp, &top, GetSysColorBrush(COLOR_3DSHADOW));  // trait de séparation
-            return 1;
-        }
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLOREDIT:
-            SetBkColor((HDC)wp, kBack);
-            SetTextColor((HDC)wp, (HWND)lp == g.prompt ? kPromptFore : kFore);
-            return (LRESULT)g.bg;
+        case WM_ERASEBKGND: Paint((HDC)wp); return 1;
+        case WM_DRAWITEM:
+            if (((DRAWITEMSTRUCT*)lp)->hwndItem == g.prompt) {
+                DrawPrompt(*(DRAWITEMSTRUCT*)lp);
+                return TRUE;
+            }
+            break;
+        case WM_CTLCOLORSTATIC:  // sortie (lecture seule)
+            SetBkColor((HDC)wp, Theme().code);
+            SetTextColor((HDC)wp, Theme().text);
+            return (LRESULT)Theme_Brush(Theme().code);
+        case WM_CTLCOLOREDIT:  // saisie, dans son cadre
+            SetBkColor((HDC)wp, InputFill());
+            SetTextColor((HDC)wp, Theme().text);
+            return (LRESULT)Theme_Brush(InputFill());
         case WM_TERM_OUTPUT: OnOutput(); return 0;
         case WM_SETFOCUS: SetFocus(g.input); return 0;
         case WM_LBUTTONDOWN: SetFocus(g.input); return 0;
@@ -413,39 +490,31 @@ HWND Term_Create(HWND parent, int id) {
     wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
     wc.lpszClassName = L"FastExplorerTerminal";
     RegisterClassExW(&wc);
-    g.bg = CreateSolidBrush(kBack);
     g.wnd = CreateWindowExW(0, wc.lpszClassName, L"Terminal", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, parent,
                             (HMENU)(INT_PTR)id, inst, nullptr);
     g.out = CreateWindowExW(0, WC_EDITW, L"",
                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL,
                             0, 0, 0, 0, g.wnd, nullptr, inst, nullptr);
     SendMessageW(g.out, EM_SETLIMITTEXT, 0, 0);
-    g.prompt = CreateWindowExW(0, WC_STATICW, L"PS>", WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_PATHELLIPSIS | SS_CENTERIMAGE,
-                               0, 0, 0, 0, g.wnd, nullptr, inst, nullptr);
+    SendMessageW(g.out, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(4, 4));
+    Theme_ApplyControl(g.out);  // barres de défilement sombres
+    // Invite dessinée par le volet (WM_DRAWITEM) : deux couleurs.
+    g.prompt = CreateWindowExW(0, WC_STATICW, L"PS>", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW, 0, 0, 0, 0, g.wnd, nullptr, inst,
+                               nullptr);
     g.input = CreateWindowExW(0, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, g.wnd,
                               nullptr, inst, nullptr);
     SendMessageW(g.input, EM_SETCUEBANNER, TRUE,
                  (LPARAM)L"Commande PowerShell (Entrée) ; ↑ ↓ : historique ; Ctrl+C : arrêter ; exit : fermer");
+    Theme_ApplyControl(g.input, ThemeCtl::Edit);
     SetWindowSubclass(g.input, InputProc, 1, 0);
     return g.wnd;
 }
 
+// La police vient du thème (Code, au ppp du volet) : la hauteur demandée ne sert plus.
 void Term_SetFont(int heightPx) {
-    HFONT f = CreateFontW(-std::max(10, heightPx * 4 / 5), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Cascadia Mono");
-    HDC dc = GetDC(nullptr);
-    HGDIOBJ old = SelectObject(dc, f);
-    wchar_t face[LF_FACESIZE] = {};
-    GetTextFaceW(dc, LF_FACESIZE, face);
-    SelectObject(dc, old);
-    ReleaseDC(nullptr, dc);
-    if (_wcsicmp(face, L"Cascadia Mono") != 0) {  // police absente : Consolas
-        DeleteObject(f);
-        f = CreateFontW(-std::max(10, heightPx * 4 / 5), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-    }
+    (void)heightPx;
+    HFONT f = Theme_Font(ThemeFont::Code, g.wnd ? GetDpiForWindow(g.wnd) : 96);
     for (HWND w : {g.out, g.prompt, g.input}) SendMessageW(w, WM_SETFONT, (WPARAM)f, TRUE);
-    if (g.font) DeleteObject(g.font);
     g.font = f;
     if (g.wnd) SendMessageW(g.wnd, WM_SIZE, 0, 0);
 }
