@@ -2023,6 +2023,20 @@ FolderView ViewFor(const std::wstring& path) {
         v.group = COL_DATE;
     }
     if (path == kLinuxPath) v.sort = Columns_Builtin(COL_NAME), v.asc = true;
+    // Téléchargements : comme l'Explorateur, regroupés par date, les plus récents d'abord (sinon les
+    // dossiers, triés en premier, cachent les derniers fichiers téléchargés).
+    static const std::wstring downloads = [] {
+        PWSTR p = nullptr;
+        std::wstring s;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DONT_VERIFY, nullptr, &p)) && p) s = ViewName(p);
+        CoTaskMemFree(p);
+        return s;
+    }();
+    if (!downloads.empty() && ViewName(path) == downloads) {
+        v.sort = Columns_Builtin(COL_DATE);
+        v.asc = false;
+        v.group = COL_DATE;
+    }
     return v;
 }
 
