@@ -3185,7 +3185,8 @@ void ToggleFullscreen() {
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         g_fullscreen = true;
     } else {
-        SetWindowLongW(g_hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+        // Acrylic : toujours sans WS_SYSMENU (voir WM_CREATE).
+        SetWindowLongW(g_hwnd, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW) & ~(Chrome_Acrylic() ? WS_SYSMENU : 0));
         SetWindowPlacement(g_hwnd, &g_fsPlace);
         SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
@@ -7361,6 +7362,35 @@ LRESULT ChromeHitTest(POINT pt) {
     return HTCAPTION;
 }
 
+// Mode Acrylic : la fenêtre n'a pas WS_SYSMENU (voir WM_CREATE), Windows n'ouvre plus le menu
+// système. On l'ouvre ici, états des commandes posés comme le ferait DefWindowProc.
+HMENU g_sysMenu = nullptr;  // menu système, pris à la création (avant le retrait de WS_SYSMENU)
+
+bool NoSysMenuStyle() { return !(GetWindowLongW(g_hwnd, GWL_STYLE) & WS_SYSMENU) && HasCaption(); }
+
+void OpenSystemMenu(POINT screen) {
+    HMENU sys = g_sysMenu;
+    if (!sys) return;
+    const bool zoomed = IsZoomed(g_hwnd), iconic = IsIconic(g_hwnd);
+    auto enable = [sys](UINT id, bool on) { EnableMenuItem(sys, id, MF_BYCOMMAND | (on ? MF_ENABLED : MF_GRAYED)); };
+    enable(SC_RESTORE, zoomed || iconic);
+    enable(SC_MOVE, !zoomed && !iconic);
+    enable(SC_SIZE, !zoomed && !iconic);
+    enable(SC_MINIMIZE, !iconic);
+    enable(SC_MAXIMIZE, !zoomed);
+    enable(SC_CLOSE, true);
+    const UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+    if (const UINT cmd = (UINT)TrackPopupMenu(sys, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, screen.x, screen.y, 0, g_hwnd, nullptr))
+        PostMessageW(g_hwnd, WM_SYSCOMMAND, cmd, 0);
+}
+
+// Alt+Espace, clic sur l'icône : sous l'icône de la barre de titre.
+void OpenSystemMenuAtIcon() {
+    POINT pt{g_chrome.icon.left, g_chrome.title.bottom};
+    ClientToScreen(g_hwnd, &pt);
+    OpenSystemMenu(pt);
+}
+
 void SetCapHot(int k) {
     if (k == g_chrome.capHot) return;
     g_chrome.capHot = k;
@@ -7632,8 +7662,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_chrome.capPressed = -1;
             SetCapHot(-1);
             break;
+        case WM_NCRBUTTONUP:
+            // Toujours ouvert par nous : avec la légende retirée (WM_NCCALCSIZE), DefWindowProc ne
+            // l'ouvrait pas non plus, même avec WS_SYSMENU.
+            if ((wp == HTCAPTION || wp == HTSYSMENU) && HasCaption()) {
+                OpenSystemMenu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                return 0;
+            }
+            break;
+        case 0x0313:  // WM_POPUPSYSTEMMENU (non documenté) : Maj+clic droit sur le bouton de la barre des tâches
+            if (NoSysMenuStyle()) {
+                OpenSystemMenu({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                return 0;
+            }
+            break;
         case WM_NCLBUTTONDOWN:
         case WM_NCLBUTTONDBLCLK:
+            if (msg == WM_NCLBUTTONDOWN && wp == HTSYSMENU && NoSysMenuStyle()) {
+                OpenSystemMenuAtIcon();
+                return 0;
+            }
             if (const int k = CapIndex(wp); k >= 0) {  // nos boutons : pas de boutons classiques dessinés par Windows
                 g_chrome.capPressed = k;
                 InvalidateCaps();
@@ -7682,6 +7730,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             Theme_ApplyWindow(hwnd, Chrome_Acrylic());
             g_prefs = ReadViewPrefs();
             CreateChildren(hwnd);
+            if ((g_sysMenu = GetSystemMenu(hwnd, FALSE)) != nullptr) {
+                AppendMenuW(g_sysMenu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(g_sysMenu, MF_STRING, ID_SYS_INDEX, L"Recherche instantanée…");
+            }
+            // Acrylic : DWM dessine ses boutons réduire / agrandir / fermer dans le cadre étendu, et
+            // sous les pixels translucides ils apparaissent en fantômes autour des nôtres. Sans
+            // WS_SYSMENU, il n'en dessine aucun (menu système rouvert à la main : OpenSystemMenu ;
+            // GetSystemMenu ne le rend plus, d'où la poignée gardée juste avant).
+            if (Chrome_Acrylic()) SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & ~WS_SYSMENU);
             // Barre de titre native retirée (WM_NCCALCSIZE) : le cadre est recalculé.
             SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             NavPane_SetViewPrefs(g_prefs);
@@ -7692,10 +7749,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             AddClipboardFormatListener(hwnd);
             RegisterDrop();
             AttachTarget(hwnd);
-            if (HMENU sys = GetSystemMenu(hwnd, FALSE)) {
-                AppendMenuW(sys, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(sys, MF_STRING, ID_SYS_INDEX, L"Recherche instantanée…");
-            }
             SetTimer(hwnd, TIMER_INDEXASK, 1500, nullptr);
             return 0;
         case WM_CONTEXTMENU:
@@ -7784,12 +7837,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_INITMENU:
-            if ((HMENU)wp == GetSystemMenu(hwnd, FALSE))
+            if (g_sysMenu && (HMENU)wp == g_sysMenu)
                 ModifyMenuW((HMENU)wp, ID_SYS_INDEX, MF_BYCOMMAND | MF_STRING, ID_SYS_INDEX,
                             Index_ServiceInstalled() ? L"Désactiver la recherche instantanée (retirer le service)"
                                                      : L"Activer la recherche instantanée…");
             break;
         case WM_SYSCOMMAND:
+            if ((wp & 0xFFF0) == SC_KEYMENU && lp == L' ' && NoSysMenuStyle()) {  // Alt+Espace
+                OpenSystemMenuAtIcon();
+                return 0;
+            }
             if ((wp & 0xFFF0) == ID_SYS_INDEX) {
                 RunIndexSetup(!Index_ServiceInstalled());
                 return 0;
@@ -8216,6 +8273,10 @@ bool HandleGlobalKeys(const MSG& m) {
     }
     if (m.message == WM_SYSKEYDOWN) {
         switch (m.wParam) {
+            case VK_SPACE:  // Acrylic (sans WS_SYSMENU) : Windows n'ouvre plus le menu système
+                if (!NoSysMenuStyle() || GetAncestor(m.hwnd, GA_ROOT) != g_hwnd) break;
+                OpenSystemMenuAtIcon();
+                return true;
             case VK_LEFT: GoBack(); return true;
             case VK_RIGHT: GoForward(); return true;
             case VK_UP: GoUp(); return true;
