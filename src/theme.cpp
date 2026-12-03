@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <dwmapi.h>
 #include <objidl.h>  // IStream, requis par gdiplus.h avec WIN32_LEAN_AND_MEAN
+#include <commctrl.h>
 #include <uxtheme.h>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +18,7 @@ using std::min;
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "comctl32.lib")
 
 namespace {
 
@@ -283,7 +285,56 @@ void Theme_ApplyControl(HWND ctl, ThemeCtl kind) {
     }
 }
 
-void Theme_ApplyListView(HWND lv, COLORREF bk) {
+// Traits verticaux entre colonnes d'une ListView en vue Détails : tracés par le contrôle lui-même,
+// même sans thème, et impossibles à désactiver. La liste est peinte dans un tampon (WM_PRINTCLIENT),
+// puis chaque trait est recouvert par la colonne de pixels juste à sa gauche (fond, survol ou
+// sélection, quelle que soit la couleur), et le tout copié à l'écran : aucun scintillement.
+namespace {
+LRESULT CALLBACK CoverLinesProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_NCDESTROY) RemoveWindowSubclass(lv, CoverLinesProc, 1);
+    if (msg == WM_ERASEBKGND) return 1;  // tout est peint dans WM_PAINT
+    if (msg != WM_PAINT || (GetWindowLongW(lv, GWL_STYLE) & LVS_TYPEMASK) != LVS_REPORT)
+        return DefSubclassProc(lv, msg, wp, lp);
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(lv, &ps);
+    RECT rc;
+    GetClientRect(lv, &rc);
+    const int w = rc.right, h = rc.bottom;
+    if (w > 0 && h > 0) {
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        Theme_Fill(mem, rc, (COLORREF)SendMessageW(lv, LVM_GETBKCOLOR, 0, 0));
+        DefSubclassProc(lv, WM_PRINTCLIENT, (WPARAM)mem, PRF_CLIENT);
+        HWND hdr = ListView_GetHeader(lv);
+        int top = 0, dx = 0;
+        if (hdr) {
+            RECT hr;
+            GetWindowRect(hdr, &hr);
+            MapWindowPoints(HWND_DESKTOP, lv, (POINT*)&hr, 2);
+            if (IsWindowVisible(hdr)) top = std::max(0L, hr.bottom);
+            dx = hr.left;
+        }
+        const int n = hdr ? Header_GetItemCount(hdr) : 0;
+        for (int i = 0; i < n; ++i) {
+            RECT ir;
+            if (!Header_GetItemRect(hdr, i, &ir)) continue;
+            const int x = ir.right + dx;
+            if (x < 3 || x > w || h <= top) continue;
+            StretchBlt(mem, x - 2, top, 3, h - top, mem, x - 3, top, 1, h - top, SRCCOPY);
+        }
+        BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+               ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+    }
+    EndPaint(lv, &ps);
+    return 0;
+}
+}  // namespace
+
+void Theme_ApplyListView(HWND lv, COLORREF bk, bool coverLines) {
     if (!lv) return;
     // Liste en « Explorer » sombre (barres de défilement sombres), en-tête en « ItemsView ».
     // Les traits verticaux que la liste trace entre les colonnes sont recouverts au dessin (ui.cpp).
@@ -293,6 +344,7 @@ void Theme_ApplyListView(HWND lv, COLORREF bk) {
         if (g_allowDarkForWindow) g_allowDarkForWindow(hdr, true);
         SetWindowTheme(hdr, L"DarkMode_ItemsView", nullptr);
     }
+    if (coverLines) SetWindowSubclass(lv, CoverLinesProc, 1, 0);
     SendMessageW(lv, 0x1001 /*LVM_SETBKCOLOR*/, 0, (LPARAM)bk);
     SendMessageW(lv, 0x1026 /*LVM_SETTEXTBKCOLOR*/, 0, (LPARAM)bk);
     SendMessageW(lv, 0x1024 /*LVM_SETTEXTCOLOR*/, 0, (LPARAM)Theme().text);

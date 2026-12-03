@@ -7630,7 +7630,7 @@ void CreateChildren(HWND hwnd) {
         ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP |
                                                   (ExplorerFlag(L"ShowInfoTip", 1) ? LVS_EX_INFOTIP : 0));
         ListView_SetCallbackMask(lv, LVIS_OVERLAYMASK | LVIS_CUT | LVIS_DROPHILITED);  // fournis par LVN_GETDISPINFO
-        Theme_ApplyListView(lv, Theme().view);
+        Theme_ApplyListView(lv, Theme().view, false);  // traits de colonnes : HideColumnLines
         Tip_Apply(ListView_GetToolTips(lv));
         SetWindowSubclass(lv, ListSubclass, 1, 0);  // en-tête de colonnes, saisie du renommage
         g_lists[k] = lv;

@@ -128,7 +128,9 @@ enum class ThemeCtl { Explorer, Edit, ComboBox, Button };
 void Theme_ApplyControl(HWND ctl, ThemeCtl kind = ThemeCtl::Explorer);
 
 // Couleurs de base d'une ListView / d'un TreeView (fond, texte) selon le thème.
-void Theme_ApplyListView(HWND lv, COLORREF bk);
+// coverLines : la liste (vue Détails) trace un trait vertical entre les colonnes ; il est recouvert
+// au dessin (sous-classement). false pour une liste qui s'en charge elle-même (liste principale).
+void Theme_ApplyListView(HWND lv, COLORREF bk, bool coverLines = true);
 void Theme_ApplyTreeView(HWND tv, COLORREF bk);
 
 // ── Dessin anticrénelé (GDI+) ──
