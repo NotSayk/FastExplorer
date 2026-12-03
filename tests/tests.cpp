@@ -1619,6 +1619,39 @@ void TestProductivity() {
     CHECK_STR(Term_Base64(L"A"), L"QQA=");
     CHECK_STR(Term_Base64(L"ab"), L"YQBiAA==");
     CHECK_STR(Term_Base64(L""), L"");
+    // Terminal : séquences ANSI.
+    {
+        AnsiParser p;
+        auto r = p.Feed(L"a\x1b[31mb\x1b[1;92mc\x1b[0md");
+        CHECK(r.size() == 4);
+        if (r.size() == 4) {
+            CHECK_STR(r[0].text, L"a");
+            CHECK(r[0].style == AnsiStyle{});
+            CHECK(r[1].text == L"b" && r[1].style.fg == 1);
+            CHECK(r[2].text == L"c" && r[2].style.fg == 10 && r[2].style.bold);
+            CHECK(r[3].text == L"d" && r[3].style == AnsiStyle{});
+        }
+        // Séquence coupée entre deux lectures, puis 256 couleurs et 24 bits.
+        r = p.Feed(L"x\x1b[38;5");
+        CHECK(r.size() == 1 && r[0].text == L"x" && p.carry == L"\x1b[38;5");
+        r = p.Feed(L";208my\x1b[48;2;1;2;3mz");
+        CHECK(r.size() == 2 && r[0].text == L"y" && r[0].style.fg == 208);
+        CHECK(r.size() == 2 && r[1].style.bg == (kAnsiRgb | 0x010203) && r[1].style.fg == 208);
+        // Défauts, inversé, souligné.
+        r = p.Feed(L"\x1b[39;49;4;7mu");
+        CHECK(r.size() == 1 && r[0].style.fg == -1 && r[0].style.bg == -1 && r[0].style.underline && r[0].style.inverse);
+        // Autres séquences retirées : effacement, curseur, titre (OSC), jeu de caractères, ESC seul en fin.
+        AnsiParser q;
+        std::wstring all;
+        for (const auto& run : q.Feed(L"\x1b[2K\x1b[1Ga\x1b]0;titre\x07" L"b\x1b(Bc\x1b]8;;http://x\x1b\\d\x1b"))
+            all += run.text;
+        CHECK_STR(all, L"abcd");
+        CHECK_STR(q.carry, L"\x1b");
+        // Séquence mal formée : le caractère qui l'interrompt reste.
+        all.clear();
+        for (const auto& run : AnsiParser{}.Feed(L"\x1b[3\ne")) all += run.text;
+        CHECK_STR(all, L"\ne");
+    }
     // Empreintes (vecteurs connus pour « abc »).
     const FileHashes h = Hash_Bytes("abc", 3);
     CHECK_STR(h.md5, L"900150983cd24fb0d6963f7d28e17f72");

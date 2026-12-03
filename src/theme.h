@@ -71,6 +71,8 @@ struct ThemeColors {
     // Jauges d'espace des lecteurs (liste Ce PC, volet de navigation)
     COLORREF meterTrack;    // fond de la jauge (blanc ~8 % sur view)
     COLORREF meterFill;     // #6084D2 : occupation (danger au-delà de 90 %)
+    // Terminal : les 16 couleurs ANSI (0–7 normales, 8–15 vives), accordées aux jetons ci-dessus
+    COLORREF ansi[16];
 };
 
 const ThemeColors& Theme();

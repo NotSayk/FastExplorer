@@ -7,6 +7,7 @@
 #include <objidl.h>  // IStream, requis par gdiplus.h avec WIN32_LEAN_AND_MEAN
 #include <commctrl.h>
 #include <uxtheme.h>
+#include <iterator>
 #include <unordered_map>
 #include <vector>
 
@@ -95,6 +96,11 @@ ThemeColors Build() {
     t.warnBg = Theme_Blend(t.warn, t.window, 36);
     t.meterTrack = Theme_Blend(kWhite, t.view, 20);
     t.meterFill = Hex(0x6084D2);
+    // noir, rouge, vert, jaune, bleu, magenta, cyan, blanc ; puis les mêmes en vif
+    const COLORREF ansi[16] = {Hex(0x31333D), t.danger,       t.ok,         t.warn,       t.meterFill,  Hex(0x9B59B6),
+                               Hex(0x1ABC9C), t.textMid,      t.textFaint,  Hex(0xF0707C), Hex(0x6CD98F), Hex(0xFDBC4B),
+                               t.accentHi,    t.synPreproc,   Hex(0x5FE0C8), t.textHi};
+    std::copy(std::begin(ansi), std::end(ansi), std::begin(t.ansi));
     return t;
 }
 
