@@ -312,7 +312,13 @@ LRESULT CALLBACK CoverLinesProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
             RECT hr;
             GetWindowRect(hdr, &hr);
             MapWindowPoints(HWND_DESKTOP, lv, (POINT*)&hr, 2);
-            if (IsWindowVisible(hdr)) top = std::max(0L, hr.bottom);
+            if (IsWindowVisible(hdr)) {
+                top = std::max(0L, hr.bottom);
+                // L'en-tête est une fenêtre enfant et la liste n'a pas WS_CLIPCHILDREN : sans cette
+                // exclusion, la copie finale écrase les titres de colonnes (bande pleine largeur,
+                // l'en-tête se décale à gauche au défilement horizontal).
+                ExcludeClipRect(dc, 0, hr.top, w, hr.bottom);
+            }
             dx = hr.left;
         }
         const int n = hdr ? Header_GetItemCount(hdr) : 0;
