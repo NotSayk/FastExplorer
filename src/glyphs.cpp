@@ -81,10 +81,10 @@ constexpr GlyphDef kDefs[] = {
     {L"DriveUsb", "R7 9 10 12 2 M9 9V3h6v6 D10.75 6 0.9 D13.25 6 0.9"},
     {L"Network", "R9 3 6 5 1 R3 16 6 5 1 R15 16 6 5 1 M12 8v4 M6 16v-4h12v4"},
     {L"Trash", TRASH},
-    {L"Linux", "M12 3C9.8 3 8.5 4.8 8.5 7.2c0 1.6-.6 2.7-1.6 4.1C5.7 13 5 14.7 5 16.5 "
-               "M12 3c2.2 0 3.5 1.8 3.5 4.2 0 1.6.6 2.7 1.6 4.1 1.2 1.7 1.9 3.4 1.9 5.2 "
-               "M3.5 19.5l2.5-3 3 3.5z M20.5 19.5l-2.5-3-3 3.5z M9 20h6 "
-               "D10.5 7 0.85 D13.5 7 0.85 M10.75 9.5L12 10.6l1.25-1.1"},
+    // Silhouette fermée, yeux, bec en chevron et pattes réduites à une base élargie : lisible à 14 px.
+    {L"Linux", "M12 3C9.8 3 8.5 4.8 8.5 7.2c0 1.6-.6 2.7-1.6 4.1C5.7 13 5 14.7 5 16.5c0 1.6.8 2.9 2 3.5H17"
+               "c1.2-.6 2-1.9 2-3.5C19 14.7 18.3 13 17.1 11.3C16.1 9.9 15.5 8.8 15.5 7.2C15.5 4.8 14.2 3 12 3z "
+               "M3.5 20H7 M17 20h3.5 M10.8 10.3L12 11.3l1.2-1 D10.4 7.4 1.05 D13.6 7.4 1.05"},
     {L"Phone", "R6 2.5 12 19 2.5 M10.5 18.5h3"},
     {L"Cloud", "M7.5 19A4.5 4.5 0 0 1 6.6 10.1A5.5 5.5 0 0 1 17.2 9A5 5 0 0 1 17 19z"},
     {L"Archive", "R3 4 18 4 1 M5 8v10.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V8 M10 12h4"},
@@ -106,7 +106,7 @@ constexpr GlyphDef kDefs[] = {
     {L"Radio", "O12 12 8 D12 12 3.5"},
     {L"Filter", "M4 5h16l-6 7.5V18l-4 2v-7.5z"},
     {L"Pin", "M9 4h6 M10 4v5.5L7 13.5h10L14 9.5V4 M12 13.5V20"},
-    {L"Settings", "G O12 12 3"},  // G : roue dentée calculée (voir Gear)
+    {L"Settings", "G O12 12 2.6"},  // G : roue dentée calculée (voir Gear)
     {L"Hash", "M5 9h15 M4 15h15 M10 4L8 20 M16 4l-2 16"},
     {L"Queue", "M4 6h14 M4 11h14 M4 16h7 M15 14v6l5-3z"},
     {L"Warning", "M12 4L2.8 19.5h18.4z M12 10v4.5 D12 17.1 1.05"},
@@ -265,15 +265,16 @@ private:
         stroke_.CloseFigure();
     }
 
-    // Roue dentée : 8 dents trapézoïdales autour de (12,12).
+    // Roue dentée : 6 dents trapézoïdales autour de (12,12). Peu de dents, larges et profondes :
+    // à 14 px, 8 dents fondaient en un anneau flou.
     void Gear() {
-        constexpr int kTeeth = 8;
-        constexpr float rOut = 9.f, rIn = 6.6f;
+        constexpr int kTeeth = 6;
+        constexpr float rOut = 9.5f, rIn = 6.3f;
         const float step = 2 * kPi / kTeeth;
         std::vector<PointF> pts;
         for (int i = 0; i < kTeeth; ++i) {
-            const float a = i * step;
-            const float spans[4][2] = {{-0.30f, rIn}, {-0.17f, rOut}, {0.17f, rOut}, {0.30f, rIn}};
+            const float a = i * step + step / 2;  // dents de biais : aucune ne tombe sur l'axe vertical
+            const float spans[4][2] = {{-0.28f, rIn}, {-0.15f, rOut}, {0.15f, rOut}, {0.28f, rIn}};
             for (const auto& sp : spans)
                 pts.emplace_back(12 + sp[1] * std::cos(a + sp[0] * step),
                                  12 + sp[1] * std::sin(a + sp[0] * step));
