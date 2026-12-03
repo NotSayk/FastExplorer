@@ -1,2 +1,9 @@
 // Icone de l'application (generee par FastExplorer.exe --appicon res\app.ico).
 1 ICON "app.ico"
+
+// Police embarquee (JetBrains Mono 2.304, SIL OFL 1.1 : voir fonts\OFL.txt), chargee par
+// theme.cpp (AddFontMemResourceEx). Identifiants : voir kFontRes dans theme.cpp.
+101 RCDATA "fonts\\JetBrainsMono-Regular.ttf"
+102 RCDATA "fonts\\JetBrainsMono-Medium.ttf"
+103 RCDATA "fonts\\JetBrainsMono-SemiBold.ttf"
+104 RCDATA "fonts\\JetBrainsMono-Bold.ttf"

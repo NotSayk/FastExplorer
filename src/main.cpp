@@ -3,6 +3,7 @@
 //   FastExplorer.exe [dossier]
 //   FastExplorer.exe --bench <dossier> [--seq|--par]   (mesures, sortie console)
 //   FastExplorer.exe --glyphs <planche.png> | --appicon <app.ico>   (icônes, voir glyphs.h)
+//   FastExplorer.exe --fonts   (polices du thème réellement choisies par GDI, sortie console)
 //
 // Architecture :
 //   nt.*       accès à ntdll (NtQueryDirectoryFile)
@@ -30,6 +31,7 @@
 #include "listing.h"
 #include "nt.h"
 #include "paths.h"
+#include "theme.h"
 #include "ui.h"
 #include "util.h"
 
@@ -85,6 +87,38 @@ int RunBench(const std::wstring& path) {
     return 0;
 }
 
+// Pour chaque police du thème (96 ppp) : famille, graisse et largeur moyenne que GDI a vraiment
+// retenues (une famille absente est remplacée sans erreur), plus le gras du terminal.
+int RunFonts() {
+    const double t0 = NowMs();
+    const wchar_t* face = Theme_FontFace();  // charge les polices embarquées
+    wchar_t s[256];
+    swprintf_s(s, L"Famille : %s (chargement %.2f ms)\n", face, NowMs() - t0);
+    Out(s);
+    HDC dc = CreateCompatibleDC(nullptr);
+    auto probe = [&](const wchar_t* label, HFONT f) {
+        HGDIOBJ old = SelectObject(dc, f);
+        wchar_t got[LF_FACESIZE] = {};
+        GetTextFaceW(dc, LF_FACESIZE, got);
+        TEXTMETRICW tm{};
+        GetTextMetricsW(dc, &tm);
+        SelectObject(dc, old);
+        swprintf_s(s, L"  %-8s %-26s poids %ld  largeur %ld  hauteur %ld\n", label, got, tm.tmWeight, tm.tmAveCharWidth,
+                   tm.tmHeight);
+        Out(s);
+    };
+    const wchar_t* names[] = {L"Ui", L"UiBold", L"Small", L"Caps", L"Title", L"Large", L"Code"};
+    for (int i = 0; i <= (int)ThemeFont::Code; ++i) probe(names[i], Theme_Font((ThemeFont)i, 96));
+    LOGFONTW lf{};  // gras du terminal : Code en FW_BOLD, comme le RichEdit
+    GetObjectW(Theme_Font(ThemeFont::Code, 96), sizeof lf, &lf);
+    lf.lfWeight = FW_BOLD;
+    HFONT bold = CreateFontIndirectW(&lf);
+    probe(L"Code+gras", bold);
+    DeleteObject(bold);
+    DeleteDC(dc);
+    return 0;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
@@ -116,7 +150,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     // Planche de test des glyphes et génération de res\app.ico.
     if (argc >= 3 && _wcsicmp(argv[1], L"--glyphs") == 0) return Glyph_RenderSheet(argv[2]);
     if (argc >= 3 && _wcsicmp(argv[1], L"--appicon") == 0) return Glyph_WriteAppIcon(argv[2]);
+    if (argc >= 2 && _wcsicmp(argv[1], L"--fonts") == 0) return RunFonts();
     std::wstring start;
+    if (argc < 2 || _wcsicmp(argv[1], L"--bench") != 0) Theme_PreloadFonts();  // fenêtre à venir
     if (argc >= 3 && _wcsicmp(argv[1], L"--bench") == 0) {
         if (argc >= 4 && _wcsicmp(argv[3], L"--seq") == 0) SetParallel(Parallel::Never);
         if (argc >= 4 && _wcsicmp(argv[3], L"--par") == 0) SetParallel(Parallel::Always);

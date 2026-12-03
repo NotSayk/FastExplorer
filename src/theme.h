@@ -106,10 +106,13 @@ enum class ThemeFont {
     Code,      // 11 px : aperçu de code, terminal
 };
 
-// Police en cache pour ce ppp (ne pas détruire). Famille : JetBrains Mono si installée,
-// sinon Cascadia Mono, sinon Consolas.
+// Police en cache pour ce ppp (ne pas détruire). Famille : JetBrains Mono embarquée dans
+// l'exécutable (Regular, Medium, SemiBold) ; sans elle, JetBrains Mono installée, sinon
+// Cascadia Mono, sinon Consolas. Theme_FontFace : nom de la famille Regular.
 HFONT Theme_Font(ThemeFont f, UINT dpi);
 const wchar_t* Theme_FontFace();
+// Charge les polices embarquées (2–3 ms) sur un fil du pool, pendant le reste du démarrage.
+void Theme_PreloadFonts();
 
 // Brosse / stylo en cache (ne pas détruire).
 HBRUSH Theme_Brush(COLORREF c);

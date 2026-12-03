@@ -7,6 +7,7 @@
 #include <objidl.h>  // IStream, requis par gdiplus.h avec WIN32_LEAN_AND_MEAN
 #include <commctrl.h>
 #include <uxtheme.h>
+#include <cwchar>
 #include <iterator>
 #include <unordered_map>
 #include <vector>
@@ -106,8 +107,6 @@ ThemeColors Build() {
 
 // ── Polices ──
 
-const wchar_t* g_face = nullptr;
-
 int CALLBACK FaceExists(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM found) {
     *(bool*)found = true;
     return 0;
@@ -122,6 +121,58 @@ bool HasFace(const wchar_t* face) {
     EnumFontFamiliesExW(dc, &lf, FaceExists, (LPARAM)&found, 0);
     ReleaseDC(nullptr, dc);
     return found;
+}
+
+// JetBrains Mono embarquée dans l'exécutable (res\app.rc) : Regular, Medium, SemiBold, Bold.
+// Bold : le gras du terminal (ANSI) et du RichEdit, sans quoi GDI le simule en élargissant chaque
+// caractère d'un pixel (colonnes décalées).
+constexpr int kFontRes[] = {101, 102, 103, 104};
+
+// Charge les polices embarquées pour ce seul processus. Vrai si toutes les graisses sont là.
+// Une police en mémoire n'est pas énumérée (EnumFontFamiliesEx) : HasFace ne la voit pas.
+bool LoadEmbeddedFonts() {
+    HMODULE mod = GetModuleHandleW(nullptr);
+    for (int id : kFontRes) {
+        HRSRC r = FindResourceW(mod, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
+        HGLOBAL g = r ? LoadResource(mod, r) : nullptr;
+        void* data = g ? LockResource(g) : nullptr;
+        const DWORD size = r ? SizeofResource(mod, r) : 0;
+        DWORD count = 0;
+        if (!data || !size || !AddFontMemResourceEx(data, size, nullptr, &count) || !count) return false;
+    }
+    return true;
+}
+
+// Familles GDI par graisse. GDI regroupe les fichiers par nom de famille « legacy » : Medium et
+// SemiBold forment leurs propres familles ; demander « JetBrains Mono » en 600 donnerait un gras
+// simulé, plus large (la chasse fixe ne tient plus).
+struct Faces {
+    const wchar_t* regular;
+    const wchar_t* medium;    // nullptr : regular
+    const wchar_t* semibold;  // nullptr : regular (GDI choisit ou simule le gras)
+};
+
+const Faces& FontFaces() {
+    static const Faces f = [] {
+        if (LoadEmbeddedFonts()) return Faces{L"JetBrains Mono", L"JetBrains Mono Medium", L"JetBrains Mono SemiBold"};
+        // Exécutable sans ressources (tests) : polices installées.
+        for (const wchar_t* face : {L"JetBrains Mono", L"JetBrainsMono Nerd Font Mono", L"Cascadia Mono", L"Consolas"})
+            if (HasFace(face)) {
+                if (wcscmp(face, L"JetBrains Mono") == 0)
+                    return Faces{face, HasFace(L"JetBrains Mono Medium") ? L"JetBrains Mono Medium" : nullptr,
+                                 HasFace(L"JetBrains Mono SemiBold") ? L"JetBrains Mono SemiBold" : nullptr};
+                return Faces{face, nullptr, nullptr};
+            }
+        return Faces{L"Consolas", nullptr, nullptr};
+    }();
+    return f;
+}
+
+const wchar_t* FaceFor(int weight) {
+    const Faces& f = FontFaces();
+    if (weight >= FW_SEMIBOLD && f.semibold) return f.semibold;
+    if (weight >= FW_MEDIUM && weight < FW_SEMIBOLD && f.medium) return f.medium;
+    return f.regular;
 }
 
 struct FontSpec {
@@ -196,16 +247,11 @@ const ThemeColors& Theme() {
     return t;
 }
 
-const wchar_t* Theme_FontFace() {
-    if (!g_face) {
-        for (const wchar_t* f : {L"JetBrains Mono", L"JetBrainsMono Nerd Font Mono", L"Cascadia Mono", L"Consolas"})
-            if (HasFace(f)) {
-                g_face = f;
-                break;
-            }
-        if (!g_face) g_face = L"Consolas";
-    }
-    return g_face;
+const wchar_t* Theme_FontFace() { return FontFaces().regular; }
+
+void Theme_PreloadFonts() {
+    // FontFaces() est une statique locale : un appel concurrent attend la fin de celui-ci.
+    TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void*) { FontFaces(); }, nullptr, nullptr);
 }
 
 HFONT Theme_Font(ThemeFont f, UINT dpi) {
@@ -221,7 +267,7 @@ HFONT Theme_Font(ThemeFont f, UINT dpi) {
     lf.lfWeight = s.weight;
     lf.lfCharSet = DEFAULT_CHARSET;
     lf.lfQuality = CLEARTYPE_QUALITY;
-    wcsncpy_s(lf.lfFaceName, Theme_FontFace(), _TRUNCATE);
+    wcsncpy_s(lf.lfFaceName, FaceFor(s.weight), _TRUNCATE);
     HFONT h = CreateFontIndirectW(&lf);
     g_fonts[key] = h;
     return h;

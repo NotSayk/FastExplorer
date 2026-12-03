@@ -13,6 +13,15 @@ Explorateur de fichiers Windows natif (C++20 / Win32), conçu pour la vitesse.
 
 Mesurer un dossier : `FastExplorer.exe --bench <dossier> [--seq|--par]`
 
+Polices du thème réellement choisies par GDI : `FastExplorer.exe --fonts`
+
+## Police
+
+L'interface utilise [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) 2.304, embarquée dans
+l'exécutable (`res\fonts\`, graisses Regular, Medium, SemiBold et Bold) et chargée pour ce seul
+processus : rien n'est installé sur la machine. Elle est distribuée sous licence SIL Open Font
+License 1.1 (`res\fonts\OFL.txt`).
+
 ## Architecture (`src/`)
 
 | Module | Rôle |
