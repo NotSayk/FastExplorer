@@ -12,6 +12,9 @@
 //   TPM_HORIZONTAL avec le rectangle d'exclusion `excl`, TPM_NONOTIFY (sinon WM_ENTERMENULOOP,
 //   WM_INITMENU, WM_INITMENUPOPUP, WM_MENUSELECT, WM_UNINITMENUPOPUP, WM_EXITMENULOOP sont envoyés).
 // Repli sur le menu natif : contraste élevé, lecteur d'écran actif, éléments MFT_OWNERDRAW.
+// Sinon le menu s'expose en MSAA / UI Automation (MENUPOPUP de MENUITEM : nom, raccourci, coche,
+// grisé, sous-menu, focus sur la ligne active) pour les autres clients : Accès vocal, loupe,
+// lecteurs d'écran qui ne s'annoncent pas, outils d'automatisation.
 // Un appel pendant qu'un de nos menus est ouvert renvoie 0.
 UINT Menu_Track(HMENU menu, UINT flags, int x, int y, HWND owner, const TPMPARAMS* excl = nullptr);
 

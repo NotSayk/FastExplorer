@@ -2,9 +2,11 @@
 
 #include "titlebar.h"
 
+#include "acc.h"
 #include "glyphs.h"
 #include "theme.h"
 
+#include <oleacc.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -14,6 +16,9 @@
 namespace {
 
 enum class Kind { None, Tab, Close, Plus, Overflow };
+
+// Action par défaut demandée par un client d'accessibilité (wp = élément) : postée, exécutée ici.
+constexpr UINT kMsgAccDo = WM_USER + 0x50;
 
 struct Part {
     Kind kind = Kind::None;
@@ -214,6 +219,59 @@ void PaintStrip(HDC target) {
     BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
 }
 
+// ── Accessibilité : les onglets, puis « Nouvel onglet » et « Tous les onglets » ──
+class StripAcc final : public AccSource {
+public:
+    long Role() const override { return ROLE_SYSTEM_PAGETABLIST; }
+    long Count() const override { return (long)g.items.size() + 1 + (g.hasOverflow ? 1 : 0); }
+    long Selected() const override { return g.cur; }
+    bool Element(long i, AccElement& e) const override {
+        const long n = (long)g.items.size();
+        RECT r{};
+        if (i < n) {
+            e.name = g.items[(size_t)i];
+            e.role = ROLE_SYSTEM_PAGETAB;
+            e.action = L"Activer";
+            e.state = STATE_SYSTEM_SELECTABLE | (i == g.cur ? STATE_SYSTEM_SELECTED : 0) |
+                      (g.hot.item == i ? STATE_SYSTEM_HOTTRACKED : 0);
+            if (Visible((int)i)) r = TabRect((int)i);
+            else e.state |= STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN;  // défilé hors de la barre
+        } else if (i == n) {
+            e.name = L"Nouvel onglet";
+            e.shortcut = L"Ctrl+T";
+            e.role = ROLE_SYSTEM_PUSHBUTTON;
+            e.action = L"Appuyer";
+            r = g.plus;
+        } else if (i == n + 1 && g.hasOverflow) {
+            e.name = L"Tous les onglets";
+            e.role = ROLE_SYSTEM_BUTTONMENU;
+            e.state = STATE_SYSTEM_HASPOPUP;
+            e.action = L"Ouvrir";
+            r = g.overflow;
+        } else {
+            return false;
+        }
+        if (!IsRectEmpty(&r)) MapWindowPoints(g.wnd, nullptr, (POINT*)&r, 2);
+        e.screen = r;
+        return true;
+    }
+    bool DoDefault(long i) override { return PostMessageW(g.wnd, kMsgAccDo, (WPARAM)i, 0) != FALSE; }
+    bool Select(long i) override { return i < (long)g.items.size() && DoDefault(i); }  // onglets seulement
+};
+
+StripAcc g_acc;
+AccSource* StripLookup(HWND w) { return w && w == g.wnd ? &g_acc : nullptr; }
+
+// Change l'onglet actif comme un clic : annonce et TCN_SELCHANGE.
+void SelectByUser(int i) {
+    if (i == g.cur) return;
+    g.cur = i;
+    LayoutStrip();
+    Invalidate();
+    Acc_Notify(EVENT_OBJECT_SELECTION, g.wnd, g.cur);
+    Notify(TCN_SELCHANGE);
+}
+
 void SetHot(Part p) {
     if (p == g.hot) return;
     g.hot = p;
@@ -266,10 +324,7 @@ LRESULT CALLBACK StripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const Part p = HitAt({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
             g.pressed = p;
             if (p.kind == Kind::Tab && p.item != g.cur) {
-                g.cur = p.item;
-                LayoutStrip();
-                Invalidate();
-                Notify(TCN_SELCHANGE);
+                SelectByUser(p.item);
             } else if (p.kind == Kind::Overflow) {
                 g.pressed = {};
                 POINT pt{g.overflow.left, g.overflow.bottom};
@@ -294,6 +349,22 @@ LRESULT CALLBACK StripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(GetParent(hwnd), WM_NOTIFY, n.idFrom, (LPARAM)&n);
             return 0;
         }
+        case WM_GETOBJECT:
+            if (const LRESULT r = Acc_OnGetObject(hwnd, wp, lp, StripLookup)) return r;
+            break;
+        case kMsgAccDo: {
+            const int n = (int)g.items.size(), i = (int)wp;
+            if (i < n) {
+                SelectByUser(i);
+            } else if (i == n) {
+                Notify(TSN_NEW);
+            } else if (g.hasOverflow) {
+                POINT pt{g.overflow.left, g.overflow.bottom};
+                ClientToScreen(hwnd, &pt);
+                Notify(TSN_OVERFLOW, -1, pt);
+            }
+            return 0;
+        }
         // ── Interface d'un WC_TABCONTROL ──
         case TCM_DELETEALLITEMS:
             g.items.clear();
@@ -301,6 +372,7 @@ LRESULT CALLBACK StripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.hot = g.pressed = {};
             LayoutStrip();
             Invalidate();
+            Acc_Notify(EVENT_OBJECT_REORDER, hwnd);
             return TRUE;
         case TCM_GETITEMCOUNT: return (LRESULT)g.items.size();
         case TCM_INSERTITEMW: {
@@ -311,12 +383,16 @@ LRESULT CALLBACK StripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if ((int)at <= g.cur && g.items.size() > 1) ++g.cur;
             LayoutStrip();
             Invalidate();
+            Acc_Notify(EVENT_OBJECT_REORDER, hwnd);
             return (LRESULT)at;
         }
         case TCM_SETITEMW: {
             const auto* it = (const TCITEMW*)lp;
             if (wp >= g.items.size() || !it) return FALSE;
-            if ((it->mask & TCIF_TEXT) && it->pszText) g.items[wp] = it->pszText;
+            if ((it->mask & TCIF_TEXT) && it->pszText && g.items[wp] != it->pszText) {
+                g.items[wp] = it->pszText;
+                Acc_Notify(EVENT_OBJECT_NAMECHANGE, hwnd, (long)wp);
+            }
             Invalidate();
             return TRUE;
         }
@@ -327,6 +403,7 @@ LRESULT CALLBACK StripProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.cur = (int)wp;
             LayoutStrip();
             Invalidate();
+            if (prev != g.cur) Acc_Notify(EVENT_OBJECT_SELECTION, hwnd, g.cur);
             return prev;
         }
         case TCM_HITTEST: {

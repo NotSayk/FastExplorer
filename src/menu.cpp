@@ -6,11 +6,13 @@
 
 #include "menu.h"
 
+#include "acc.h"
 #include "glyphs.h"
 #include "theme.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <oleacc.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -30,6 +32,7 @@ constexpr UINT_PTR kTimerWatch = 4;   // l'application a perdu le premier plan
 constexpr UINT kHoverDelay = 250;
 constexpr UINT kScrollDelay = 40;
 constexpr UINT kWatchDelay = 100;
+constexpr UINT kMsgAccDo = WM_USER + 0x50;  // action par défaut d'un client d'accessibilité (wp = ligne)
 
 struct Item {
     std::wstring label;  // avec les « & » (traités par DrawText)
@@ -339,11 +342,7 @@ void SetHot(State& s, int li, int i) {
         UINT f = MF_HILITE | (it.sub ? MF_POPUP : 0) | (it.disabled ? MF_GRAYED : 0) | (it.checked ? MF_CHECKED : 0);
         SendMessageW(s.owner, WM_MENUSELECT, MAKEWPARAM(it.sub ? (UINT)i : it.id, f), (LPARAM)L.menu);
     }
-    // Accessibilité minimale : le nom de la fenêtre est celui de la ligne active.
-    std::wstring name = it.name;
-    if (!it.accel.empty()) name += L" " + it.accel;
-    SetWindowTextW(L.wnd, name.c_str());
-    NotifyWinEvent(EVENT_OBJECT_FOCUS, L.wnd, OBJID_CLIENT, CHILDID_SELF);
+    Acc_Notify(EVENT_OBJECT_FOCUS, L.wnd, i);  // la ligne active (voir MenuAcc)
 }
 
 int NextSelectable(const Level& L, int from, int dir) {
@@ -657,10 +656,98 @@ void OnChar(State& s, wchar_t c) {
     }
 }
 
+// ── Accessibilité : un niveau est un MENUPOPUP dont les lignes sont des MENUITEM ──
+// Une seule source pour tous les niveaux : la recherche (appelée au début de chaque appel COM, sur le
+// thread de l'interface) y range le niveau visé.
+class MenuAcc final : public AccSource {
+public:
+    int li = -1;
+    const Level* Lv() const {
+        const State* s = g_state;
+        return s && li >= 0 && li < (int)s->levels.size() ? &s->levels[(size_t)li] : nullptr;
+    }
+    long Role() const override { return ROLE_SYSTEM_MENUPOPUP; }
+    std::wstring Name() const override {  // sous-menu : le nom de la ligne qui l'a ouvert
+        const Level* L = Lv();
+        if (!L || li == 0 || L->parentItem < 0) return {};
+        return g_state->levels[(size_t)li - 1].items[(size_t)L->parentItem].name;
+    }
+    long Count() const override {
+        const Level* L = Lv();
+        return L ? (long)L->items.size() : 0;
+    }
+    long Focused() const override {
+        const Level* L = Lv();
+        return L ? L->hot : -1;
+    }
+    bool Element(long i, AccElement& e) const override {
+        const Level* L = Lv();
+        if (!L || i < 0 || i >= (long)L->items.size()) return false;
+        const State& s = *g_state;
+        const Item& it = L->items[(size_t)i];
+        RECT wr;
+        GetWindowRect(L->wnd, &wr);
+        const int top = ContentTop(s, *L), y = top + it.y - L->scroll;
+        if (y + it.h <= top || y >= top + ViewH(s, *L)) {
+            e.state = STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN;  // défilée hors du menu
+        } else {
+            e.screen = {wr.left + s.S(kPad), wr.top + y, wr.right - s.S(kPad), wr.top + y + it.h};
+        }
+        if (it.sep) {
+            e.role = ROLE_SYSTEM_SEPARATOR;
+            return true;
+        }
+        e.role = ROLE_SYSTEM_MENUITEM;
+        e.name = it.name;
+        // Raccourci de l'application s'il y en a un, sinon la lettre soulignée (comme le menu natif).
+        e.shortcut = !it.accel.empty() ? it.accel : it.mnemonic ? std::wstring(1, (wchar_t)towupper(it.mnemonic)) : L"";
+        e.action = it.disabled ? L"" : it.sub ? L"Ouvrir" : L"Exécuter";
+        e.state |= STATE_SYSTEM_FOCUSABLE;
+        if (i == L->hot && !it.disabled) e.state |= STATE_SYSTEM_FOCUSED | STATE_SYSTEM_HOTTRACKED;
+        if (it.disabled) e.state |= STATE_SYSTEM_UNAVAILABLE;
+        if (it.checked) e.state |= STATE_SYSTEM_CHECKED;
+        if (it.sub) {
+            const bool open = li + 1 < (int)s.levels.size() && s.levels[(size_t)li + 1].parentItem == (int)i;
+            e.state |= STATE_SYSTEM_HASPOPUP | (open ? STATE_SYSTEM_EXPANDED : STATE_SYSTEM_COLLAPSED);
+        }
+        if (it.isDefault) e.state |= STATE_SYSTEM_DEFAULT;
+        return true;
+    }
+    bool DoDefault(long i) override {
+        const Level* L = Lv();
+        return L && i >= 0 && i < (long)L->items.size() && L->items[(size_t)i].Selectable() &&
+               PostMessageW(L->wnd, kMsgAccDo, (WPARAM)i, 0);
+    }
+};
+
+MenuAcc g_menuAcc;
+
+AccSource* MenuLookup(HWND w) {
+    const State* s = g_state;
+    if (!s) return nullptr;
+    for (size_t k = 0; k < s->levels.size(); ++k)
+        if (s->levels[k].wnd == w) {
+            g_menuAcc.li = (int)k;
+            return &g_menuAcc;
+        }
+    return nullptr;
+}
+
 LRESULT CALLBACK MenuProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     State* s = g_state;
     const int li = (int)GetWindowLongPtrW(h, GWLP_USERDATA);
     switch (msg) {
+        case WM_GETOBJECT:
+            if (const LRESULT r = Acc_OnGetObject(h, wp, lp, MenuLookup)) return r;
+            break;
+        case kMsgAccDo:
+            if (s && li >= 0 && li < (int)s->levels.size() && s->levels[(size_t)li].wnd == h &&
+                wp < s->levels[(size_t)li].items.size()) {
+                CloseFrom(*s, li + 1);  // le niveau visé devient le plus profond, comme au clavier
+                SetHot(*s, li, (int)wp);
+                Activate(*s, li, (int)wp, true);
+            }
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(h, &ps);
