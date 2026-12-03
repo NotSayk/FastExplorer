@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
+#include <cwchar>
 #include <memory>
 
 #pragma comment(lib, "propsys")
@@ -579,6 +581,97 @@ void Arrange() {
 
 void EndEdit(bool commit);
 
+// ── Numéros de ligne de l'aperçu de code ──
+// Gouttière à gauche du RichEdit : son rectangle de mise en forme (EM_SETRECT) commence après elle,
+// le texte (et son défilement horizontal) n'y passe jamais. Peinte après le contrôle, puis de nouveau
+// dès que la première ligne visible bouge (molette, clavier, barre, sélection à la souris).
+int g_gutterW = 0;
+struct {
+    int first = -1;
+    LONG y = LONG_MIN;
+} g_gutterAt;  // première ligne peinte et son ordonnée
+
+LONG LineTop(int line) {
+    POINTL p{};
+    SendMessageW(g_code, EM_POSFROMCHAR, (WPARAM)&p, SendMessageW(g_code, EM_LINEINDEX, line, 0));
+    return p.y;
+}
+
+void SetCodeRect() {
+    RECT rc;
+    GetClientRect(g_code, &rc);
+    const LONG left = g_gutterW + S(10);
+    const RECT fr{left, S(2), std::max(left, rc.right - S(8)), rc.bottom};
+    SendMessageW(g_code, EM_SETRECT, 0, (LPARAM)&fr);
+}
+
+void PaintGutter(HDC dc) {
+    if (g_gutterW <= 0) return;
+    RECT rc;
+    GetClientRect(g_code, &rc);
+    const ThemeColors& t = Theme();
+    Theme_Fill(dc, {0, 0, g_gutterW, rc.bottom}, t.code);
+    HGDIOBJ old = SelectObject(dc, g_mono);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    const int lines = (int)SendMessageW(g_code, EM_GETLINECOUNT, 0, 0);
+    int line = (int)SendMessageW(g_code, EM_GETFIRSTVISIBLELINE, 0, 0);
+    g_gutterAt = {line, LineTop(line)};
+    for (; line < lines; ++line) {
+        const LONG y = LineTop(line);
+        if (y >= rc.bottom) break;
+        wchar_t num[16];
+        const int n = swprintf_s(num, L"%d", line + 1);
+        Theme_Text(dc, num, n, {0, y, g_gutterW - S(4), y + tm.tmHeight}, t.textFaint, g_mono,
+                   DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+void PaintGutterNow() {
+    if (HDC dc = GetDC(g_code)) {
+        PaintGutter(dc);
+        ReleaseDC(g_code, dc);
+    }
+}
+
+void GutterIfMoved() {
+    const int first = (int)SendMessageW(g_code, EM_GETFIRSTVISIBLELINE, 0, 0);
+    if (first != g_gutterAt.first || LineTop(first) != g_gutterAt.y) PaintGutterNow();
+}
+
+LRESULT CALLBACK CodeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_NCDESTROY: RemoveWindowSubclass(h, CodeProc, 1); break;
+        case WM_PAINT: {
+            const LRESULT r = DefSubclassProc(h, msg, wp, lp);
+            PaintGutterNow();
+            return r;
+        }
+        case WM_SIZE: {
+            const LRESULT r = DefSubclassProc(h, msg, wp, lp);
+            SetCodeRect();  // le contrôle remet son rectangle par défaut
+            return r;
+        }
+        case WM_VSCROLL:
+        case WM_MOUSEWHEEL:
+        case WM_KEYDOWN:
+        case WM_TIMER:  // défilement automatique pendant une sélection à la souris
+        case WM_MOUSEMOVE:
+        case WM_LBUTTONDOWN:
+        case EM_SCROLL:
+        case EM_LINESCROLL:
+        case EM_SCROLLCARET:
+        case EM_SETSEL:
+        case EM_EXSETSEL: {
+            const LRESULT r = DefSubclassProc(h, msg, wp, lp);
+            GutterIfMoved();
+            return r;
+        }
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 // Code coloré : RTF lu par le RichEdit, puis la police monospace de l'aperçu (taille comprise).
 void ShowCode(const std::string& rtf) {
     struct Src {
@@ -606,6 +699,19 @@ void ShowCode(const std::string& rtf) {
         cf.yHeight = MulDiv(std::abs(lf.lfHeight), 1440, (int)GetDpiForWindow(g_code));  // twips
         SendMessageW(g_code, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
     }
+    // Gouttière : assez large pour le plus grand numéro (au moins deux chiffres).
+    int digits = 1;
+    for (int n = std::max(1, (int)SendMessageW(g_code, EM_GETLINECOUNT, 0, 0)); n >= 10; n /= 10) ++digits;
+    SIZE zero{};
+    if (HDC dc = GetDC(g_code)) {
+        HGDIOBJ old = SelectObject(dc, g_mono);
+        GetTextExtentPoint32W(dc, L"0", 1, &zero);
+        SelectObject(dc, old);
+        ReleaseDC(g_code, dc);
+    }
+    g_gutterW = std::max(2, digits) * (int)zero.cx + S(12);
+    g_gutterAt = {};
+    SetCodeRect();
     SendMessageW(g_code, EM_SETSEL, 0, 0);
     SendMessageW(g_code, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_code, nullptr, TRUE);
@@ -922,9 +1028,9 @@ HWND Pane_Create(HWND parent, int id, std::function<void(const std::wstring&)> s
                                  0, 0, 0, 0, g_pane, nullptr, inst, nullptr);
         SendMessageW(g_code, EM_EXLIMITTEXT, 0, 16 << 20);
         SendMessageW(g_code, EM_SETTARGETDEVICE, 0, 1);  // pas de retour à la ligne
-        SendMessageW(g_code, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
         SendMessageW(g_code, EM_SETBKGNDCOLOR, 0, (LPARAM)Theme().code);
         Theme_ApplyControl(g_code);
+        SetWindowSubclass(g_code, CodeProc, 1, 0);  // numéros de ligne (marges : SetCodeRect)
     }
     g_host = CreateWindowExW(0, L"FastExplorerPreviewHost", L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, g_pane, nullptr,
                              inst, nullptr);
