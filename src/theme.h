@@ -130,7 +130,12 @@ void Theme_ApplyControl(HWND ctl, ThemeCtl kind = ThemeCtl::Explorer);
 // Couleurs de base d'une ListView / d'un TreeView (fond, texte) selon le thème.
 // coverLines : la liste (vue Détails) trace un trait vertical entre les colonnes ; il est recouvert
 // au dessin (sous-classement). false pour une liste qui s'en charge elle-même (liste principale).
+// Les listes sous-classées ici dessinent aussi leur en-tête de colonnes (Theme_HeaderCustomDraw).
 void Theme_ApplyListView(HWND lv, COLORREF bk, bool coverLines = true);
+// En-tête de colonnes (SysHeader32) dessiné par nous, à appeler sur son NM_CUSTOMDRAW : fond `bk`,
+// texte atténué, colonne triée en accent avec un chevron fin, séparateurs discrets, filet bas.
+// (NMCUSTOMDRAW de <commctrl.h>, déclaré ici sans l'inclure.)
+LRESULT Theme_HeaderCustomDraw(struct tagNMCUSTOMDRAWINFO* cd, COLORREF bk);
 void Theme_ApplyTreeView(HWND tv, COLORREF bk);
 
 // ── Dessin anticrénelé (GDI+) ──

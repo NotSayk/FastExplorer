@@ -292,6 +292,9 @@ void Theme_ApplyControl(HWND ctl, ThemeCtl kind) {
 namespace {
 LRESULT CALLBACK CoverLinesProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(lv, CoverLinesProc, 1);
+    if (msg == WM_NOTIFY)  // en-tête de colonnes : même dessin que la liste principale
+        if (auto* h = (NMHDR*)lp; h->code == NM_CUSTOMDRAW && h->hwndFrom == ListView_GetHeader(lv))
+            return Theme_HeaderCustomDraw((NMCUSTOMDRAW*)lp, ListView_GetBkColor(lv));
     if (msg == WM_ERASEBKGND) return 1;  // tout est peint dans WM_PAINT
     if (msg != WM_PAINT || (GetWindowLongW(lv, GWL_STYLE) & LVS_TYPEMASK) != LVS_REPORT)
         return DefSubclassProc(lv, msg, wp, lp);
@@ -339,6 +342,78 @@ LRESULT CALLBACK CoverLinesProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
     return 0;
 }
 }  // namespace
+
+// ── En-tête de colonnes (SysHeader32) : dessiné par nous ──
+// Le bouton ▾ (HDF_SPLITBUTTON) reste celui de l'en-tête : on ne fait que le dessiner, ses clics
+// passent par LVN_COLUMNDROPDOWN comme avant.
+namespace {
+void DrawChevron(HDC dc, int cx, int cy, bool up, COLORREF c, int dpi) {
+    const int w = std::max(3, MulDiv(4, dpi, 96)), h = std::max(2, MulDiv(2, dpi, 96));
+    POINT p[3] = {{cx - w, up ? cy + h : cy - h}, {cx, up ? cy - h : cy + h}, {cx + w, up ? cy + h : cy - h}};
+    HGDIOBJ old = SelectObject(dc, Theme_Pen(c, std::max(1, MulDiv(1, dpi, 96))));
+    Polyline(dc, p, 3);
+    SelectObject(dc, old);
+}
+}  // namespace
+
+LRESULT Theme_HeaderCustomDraw(NMCUSTOMDRAW* cd, COLORREF bk) {
+    HWND hdr = cd->hdr.hwndFrom;
+    HDC dc = cd->hdc;
+    const ThemeColors& t = Theme();
+    const int dpi = (int)GetDpiForWindow(hdr);
+    auto S = [dpi](int v) { return MulDiv(v, dpi, 96); };
+    switch (cd->dwDrawStage) {
+        case CDDS_PREPAINT: {
+            RECT r;
+            GetClientRect(hdr, &r);
+            Theme_Fill(dc, r, bk);
+            return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+        }
+        case CDDS_ITEMPREPAINT: {
+            const int i = (int)cd->dwItemSpec;
+            RECT r = cd->rc;
+            const bool hot = (cd->uItemState & CDIS_HOT) != 0;
+            Theme_Fill(dc, r, hot ? t.hover : bk);
+            wchar_t text[260] = {};
+            HDITEMW hi{};
+            hi.mask = HDI_TEXT | HDI_FORMAT;
+            hi.pszText = text;
+            hi.cchTextMax = _countof(text);
+            Header_GetItem(hdr, i, &hi);
+            const bool up = (hi.fmt & HDF_SORTUP) != 0, down = (hi.fmt & HDF_SORTDOWN) != 0;
+            RECT tr{r.left + S(8), r.top, r.right - S(8), r.bottom - S(1)};
+            RECT dd{};
+            if ((hi.fmt & HDF_SPLITBUTTON) && Header_GetItemDropDownRect(hdr, i, &dd)) {
+                tr.right = std::min(tr.right, dd.left);
+                if (hot) DrawChevron(dc, (dd.left + dd.right) / 2, (r.top + r.bottom) / 2, false, t.textDim, dpi);
+            }
+            if (up || down) {
+                DrawChevron(dc, tr.right - S(4), (r.top + r.bottom) / 2, up, t.accentText, dpi);
+                tr.right -= S(14);
+            }
+            const UINT align = (hi.fmt & HDF_RIGHT) ? DT_RIGHT : (hi.fmt & HDF_CENTER) ? DT_CENTER : DT_LEFT;
+            if (tr.right > tr.left)
+                Theme_Text(dc, text, -1, tr, up || down ? t.accentText : t.textDim, Theme_Font(ThemeFont::Small, (UINT)dpi),
+                           DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | align);
+            const RECT sep{r.right - 1, r.top + S(7), r.right, r.bottom - S(7)};  // séparateur discret
+            Theme_Fill(dc, sep, t.border);
+            return CDRF_SKIPDEFAULT;
+        }
+        case CDDS_POSTPAINT: {
+            RECT rc;
+            GetClientRect(hdr, &rc);
+            LONG right = rc.left;  // au-delà de la dernière colonne : le fond, pas celui du thème
+            for (int i = 0, n = Header_GetItemCount(hdr); i < n; ++i) {
+                RECT ir;
+                if (Header_GetItemRect(hdr, i, &ir)) right = std::max(right, ir.right);
+            }
+            if (right < rc.right) Theme_Fill(dc, {right, rc.top, rc.right, rc.bottom}, bk);
+            Theme_Fill(dc, {rc.left, rc.bottom - std::max(1, S(1)), rc.right, rc.bottom}, t.border);
+            return CDRF_DODEFAULT;
+        }
+    }
+    return CDRF_DODEFAULT;
+}
 
 void Theme_ApplyListView(HWND lv, COLORREF bk, bool coverLines) {
     if (!lv) return;
