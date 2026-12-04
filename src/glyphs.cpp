@@ -112,6 +112,7 @@ constexpr GlyphDef kDefs[] = {
     {L"Warning", "M12 4L2.8 19.5h18.4z M12 10v4.5 D12 17.1 1.05"},
     {L"Info", "O12 12 9 M12 11v5.5 D12 7.9 1.1"},
     {L"Lightning", "M13 3L5 13.5h6L10 21l8-10.5h-6z"},
+    {L"Power", "M12 3v8 M7.05 8.05A7 7 0 1 0 16.95 8.05"},  // arc ouvert en haut, trait vertical
 };
 static_assert(sizeof(kDefs) / sizeof(kDefs[0]) == (size_t)Glyph::Count_, "kDefs doit suivre l'enum Glyph");
 
