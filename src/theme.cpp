@@ -406,3 +406,98 @@ void Theme_Text(HDC dc, const wchar_t* s, int len, RECT r, COLORREF c, HFONT f, 
     SetBkMode(dc, mode);
     SelectObject(dc, old);
 }
+
+// ── Zoom des icônes au survol ──
+// Quelques éléments au plus (celui qui entre, celui qui sort) : un vecteur parcouru suffit.
+// Un seul minuteur de thread, actif seulement pendant une animation.
+namespace {
+struct HoverAnim {
+    HWND hwnd;
+    UINT_PTR key;
+    float from, to;  // progression de départ et d'arrivée (to : 0 ou 1)
+    double t0;       // début, en ms
+    RECT rc;         // zone à redessiner, coordonnées client de hwnd
+    bool live;       // encore des images à produire
+};
+std::vector<HoverAnim> g_hover;
+UINT_PTR g_hoverTimer = 0;
+
+double HoverNowMs() {
+    static const double perMs = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return (double)f.QuadPart / 1000.0;
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / perMs;
+}
+
+float HoverValue(const HoverAnim& a, double now) {
+    const double p = std::clamp((now - a.t0) / ThemeMetrics::kHoverMs, 0.0, 1.0);
+    const double e = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);  // cubique : départ vif, arrivée douce
+    return (float)(a.from + (a.to - a.from) * e);
+}
+
+bool HoverAnimationsOn() {
+    BOOL on = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+    return on && !Theme_HighContrast();
+}
+
+void CALLBACK HoverTick(HWND, UINT, UINT_PTR, DWORD) {
+    const double now = HoverNowMs();
+    bool running = false;
+    for (size_t i = 0; i < g_hover.size();) {
+        HoverAnim& a = g_hover[i];
+        if (!IsWindow(a.hwnd)) {
+            g_hover.erase(g_hover.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        if (a.live) {
+            InvalidateRect(a.hwnd, &a.rc, FALSE);
+            if (now - a.t0 >= ThemeMetrics::kHoverMs) {
+                a.live = false;  // cette invalidation produit l'image finale
+                if (a.to == 0.f) {  // revenu au repos : plus rien à retenir
+                    g_hover.erase(g_hover.begin() + (ptrdiff_t)i);
+                    continue;
+                }
+            }
+        }
+        running = running || a.live;
+        ++i;
+    }
+    if (!running && g_hoverTimer) {
+        KillTimer(nullptr, g_hoverTimer);
+        g_hoverTimer = 0;
+    }
+}
+
+void StartHoverTimer() {
+    if (!g_hoverTimer) g_hoverTimer = SetTimer(nullptr, 0, 15, HoverTick);
+}
+}  // namespace
+
+float Theme_HoverAnim(HWND hwnd, UINT_PTR key, bool hot, const RECT& rc) {
+    static const DWORD uiThread = GetCurrentThreadId();  // premier appel : thread de l'interface
+    if (GetCurrentThreadId() != uiThread) return 0.f;
+    auto it = std::find_if(g_hover.begin(), g_hover.end(),
+                           [&](const HoverAnim& a) { return a.hwnd == hwnd && a.key == key; });
+    if (it == g_hover.end()) {
+        if (!hot || !HoverAnimationsOn()) return 0.f;
+        g_hover.push_back({hwnd, key, 0.f, 1.f, HoverNowMs(), rc, true});
+        StartHoverTimer();
+        return 0.f;
+    }
+    const double now = HoverNowMs();
+    it->rc = rc;  // la zone a pu bouger (défilement, mise en page)
+    const float target = hot ? 1.f : 0.f;
+    if (it->to != target) {  // demi-tour : repart de la valeur affichée
+        it->from = HoverValue(*it, now);
+        it->to = target;
+        it->t0 = now;
+        it->live = true;
+        StartHoverTimer();
+    }
+    return HoverValue(*it, now);
+}

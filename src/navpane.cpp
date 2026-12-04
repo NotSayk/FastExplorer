@@ -667,7 +667,8 @@ LRESULT TreeCustomDraw(NMTVCUSTOMDRAW* cd) {
         int cx = Px(16), cy = cx;
         if (HIMAGELIST il = TreeView_GetImageList(g_tree, TVSIL_NORMAL)) ImageList_GetIconSize(il, &cx, &cy);
         const RECT ir{tr.left - cx - Px(3), row.top + (line - cy) / 2, tr.left - Px(3), row.top + (line - cy) / 2 + cy};
-        Glyph_Draw(dc, GlyphOf(h, n), ir, sel ? t.accentText : t.textMid, Px(15));
+        const float zoom = Theme_HoverScale(Theme_HoverAnim(g_tree, (UINT_PTR)h, hot, row));
+        Glyph_Draw(dc, GlyphOf(h, n), ir, sel ? t.accentText : t.textMid, Px(15), 0, zoom);
     }
     first.left = tr.left + Px(2);
     Theme_Text(dc, text, -1, first, sel ? t.textHi : t.text, Theme_Font(ThemeFont::Ui, dpi),

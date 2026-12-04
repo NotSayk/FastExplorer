@@ -19,7 +19,8 @@ enum class Glyph {
 
 // Dessine le glyphe centré dans r, carré de `sizePx` (0 = min(largeur, hauteur)).
 // strokePx : épaisseur du trait (0 = 1,6 × échelle de sizePx/24).
-void Glyph_Draw(HDC dc, Glyph g, const RECT& r, COLORREF color, int sizePx = 0, float strokePx = 0);
+// zoom : agrandissement autour du centre (survol animé, Theme_HoverScale), trait compris.
+void Glyph_Draw(HDC dc, Glyph g, const RECT& r, COLORREF color, int sizePx = 0, float strokePx = 0, float zoom = 1.f);
 
 // Nom du glyphe (planche de test).
 const wchar_t* Glyph_Name(Glyph g);

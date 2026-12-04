@@ -142,3 +142,19 @@ void Theme_FrameRound(HDC dc, const RECT& r, int radiusPx, COLORREF border, int 
 void Theme_Fill(HDC dc, const RECT& r, COLORREF c);
 // Texte sur une ligne, couleur donnée, fond transparent. flags : DT_*.
 void Theme_Text(HDC dc, const wchar_t* s, int len, RECT r, COLORREF c, HFONT f, UINT flags);
+
+// ── Zoom des icônes au survol ──
+namespace ThemeMetrics {
+constexpr float kHoverZoom = 0.12f;  // agrandissement d'une icône survolée (16 px → ~18 px)
+constexpr int kHoverMs = 140;        // durée de l'entrée comme de la sortie
+}  // namespace ThemeMetrics
+
+// Progression (0 → 1) de l'animation de survol de l'élément `key` de `hwnd` : 0 au repos, 1 survolé,
+// entre les deux pendant une entrée ou une sortie (départ vif, arrivée douce). À appeler pendant le
+// dessin de l'élément, avec son état de survol actuel ; tant que l'animation court, un minuteur du
+// thread invalide `rc` (coordonnées client de hwnd) environ 60 fois par seconde, puis s'arrête.
+// Thread de l'interface seulement (0 ailleurs). Toujours 0 en contraste élevé ou si Windows coupe
+// les animations (SPI_GETCLIENTAREAANIMATION). Coût hors animation : un parcours de quelques éléments.
+float Theme_HoverAnim(HWND hwnd, UINT_PTR key, bool hot, const RECT& rc);
+// Échelle d'une icône pour la progression p : 1 → 1 + zoom.
+inline float Theme_HoverScale(float p, float zoom = ThemeMetrics::kHoverZoom) { return 1.f + zoom * p; }

@@ -215,6 +215,10 @@ pied avec boutons, champs, cases à cocher, boutons radio, listes), réutilisé 
 
 - [ ] Apparition des menus et de la palette (fondu 80 ms).
 - [ ] Survol des lignes et boutons (sans animation : instantané, pour rester rapide).
+- [x] Zoom des icônes au survol (+12 %, 140 ms, `Theme_HoverAnim`) : boutons de navigation et de
+      commandes, onglets (icône, ×, +, liste), volet de navigation, liste de fichiers (icône du Shell
+      redessinée agrandie à `CDDS_ITEMPOSTPAINT`, ~6 px au plus pour les grandes icônes). Coupé en
+      contraste élevé ou sans animations Windows. **À vérifier sous Windows** (écrit sans compilateur).
 - [ ] Barre d'activité fine pendant une lecture de dossier longue / une recherche.
 
 ## 16. Vérifications finales

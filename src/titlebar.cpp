@@ -145,6 +145,9 @@ void EnsureBuffer(HDC target, int w, int h) {
     g.bh = h;
 }
 
+// Clés du zoom au survol (Theme_HoverAnim) : icône d'onglet, ×, boutons + et liste.
+constexpr UINT_PTR kZoomTab = 0, kZoomClose = 0x100000, kZoomButton = 0x200000;
+
 void PaintStrip(HDC target) {
     RECT rc;
     GetClientRect(g.wnd, &rc);
@@ -191,7 +194,8 @@ void PaintStrip(HDC target) {
         }
         const int cy = (body.top + body.bottom) / 2;
         RECT icon{body.left + Px(10), cy - Px(7), body.left + Px(24), cy + Px(7)};
-        Glyph_Draw(dc, Glyph::Folder, icon, active ? t.accentHi : t.textDim, Px(14));
+        Glyph_Draw(dc, Glyph::Folder, icon, active ? t.accentHi : t.textDim, Px(14), 0,
+                   Theme_HoverScale(Theme_HoverAnim(g.wnd, kZoomTab + (UINT_PTR)i, hover, rc)));
         const bool showClose = active || hover;
         RECT text{icon.right + Px(8), body.top, (showClose ? CloseRect(i).left : body.right) - Px(6), body.bottom};
         Theme_Text(dc, g.items[i].c_str(), (int)g.items[i].size(), text, active ? t.textHi : (hover ? t.text : t.textDim),
@@ -200,13 +204,17 @@ void PaintStrip(HDC target) {
             const RECT c = CloseRect(i);
             const bool ch = g.hot == Part{Kind::Close, i};
             if (ch) Theme_FillRound(dc, c, Px(4), g.pressed == g.hot ? t.borderStrong : t.hoverStrong);
-            Glyph_Draw(dc, Glyph::Close, c, ch ? t.textHi : t.textDim, Px(10));
+            Glyph_Draw(dc, Glyph::Close, c, ch ? t.textHi : t.textDim, Px(10), 0,
+                       Theme_HoverScale(Theme_HoverAnim(g.wnd, kZoomClose + (UINT_PTR)i, ch, rc)));
+        } else {
+            Theme_HoverAnim(g.wnd, kZoomClose + (UINT_PTR)i, false, rc);  // × masqué : zoom remis au repos
         }
     }
     auto button = [&](const RECT& r, Kind k, Glyph gl) {
         const bool on = g.hot.kind == k;
         if (on) Theme_FillRound(dc, r, Px(ThemeMetrics::kRadiusRow), g.pressed == g.hot ? t.borderStrong : hoverBg);
-        Glyph_Draw(dc, gl, r, on ? t.textHi : t.textDim, Px(12));
+        Glyph_Draw(dc, gl, r, on ? t.textHi : t.textDim, Px(12), 0,
+                   Theme_HoverScale(Theme_HoverAnim(g.wnd, kZoomButton + (UINT_PTR)k, on, rc)));
     };
     button(g.plus, Kind::Plus, Glyph::Plus);
     if (g.hasOverflow) button(g.overflow, Kind::Overflow, Glyph::ChevronDown);

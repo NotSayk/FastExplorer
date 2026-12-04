@@ -54,6 +54,8 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <map>
@@ -66,6 +68,7 @@
 #include <unordered_set>
 #include <vector>
 
+#pragma comment(lib, "msimg32.lib")  // AlphaBlend (zoom de l'icône survolée)
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
@@ -1508,6 +1511,7 @@ int EntryOfRow(const View& v, int row) {
 struct RowPaint {
     bool sel = false, focused = false, cut = false, hidden = false, hot = false;
     int idx = -1, row = -1;
+    float zoom = 0.f;  // progression du zoom de l'icône survolée (Theme_HoverAnim), 0 = au repos
 };
 RowPaint g_row;
 bool g_listFocused[2];  // la liste a le focus clavier (lu à CDDS_PREPAINT)
@@ -1705,6 +1709,150 @@ void StripRowBack(HDC dc, const ListCtx& c, int row, const RECT& strip, bool sel
     }
 }
 
+// ── Zoom de l'icône survolée ──
+// La liste dessine elle-même l'icône (image du Shell, miniature, surimpression). Pendant le zoom, à
+// CDDS_ITEMPOSTPAINT, ses pixels sont effacés (fond de la ligne) et l'image est redessinée agrandie.
+// Uniquement des aplats GDI et AlphaBlend, sans découpe ni GDI+ : le DC d'une ligne redessinée seule
+// est un tampon décalé (voir StripRowBack). Coût : une image, seulement pendant le survol.
+
+// Image d'une liste d'images en BGRA prémultiplié (haut en bas).
+struct IconPixels {
+    int w = 0, h = 0;
+    std::vector<uint32_t> px;
+};
+
+// Rendue sur noir puis sur blanc : l'écart donne l'alpha, y compris pour les icônes à masque (sans
+// canal alpha) et les surimpressions. Sur noir : couleur × alpha, c'est-à-dire le prémultiplié.
+bool RenderListImage(HIMAGELIST il, int image, UINT overlay, int w, int h, IconPixels& out) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC mem = CreateCompatibleDC(nullptr);
+    if (!mem) return false;
+    void* bits[2] = {};
+    HBITMAP bmp[2] = {CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits[0], nullptr, 0),
+                      CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits[1], nullptr, 0)};
+    const bool ok = bmp[0] && bmp[1] && bits[0] && bits[1];
+    if (ok) {
+        const RECT all{0, 0, w, h};
+        for (int k = 0; k < 2; ++k) {
+            HGDIOBJ old = SelectObject(mem, bmp[k]);
+            FillRect(mem, &all, (HBRUSH)GetStockObject(k ? WHITE_BRUSH : BLACK_BRUSH));
+            ImageList_Draw(il, image, mem, 0, 0, ILD_TRANSPARENT | overlay);
+            SelectObject(mem, old);
+        }
+        GdiFlush();
+        const auto* b = (const uint8_t*)bits[0];
+        const auto* wh = (const uint8_t*)bits[1];
+        out.w = w;
+        out.h = h;
+        out.px.assign((size_t)w * (size_t)h, 0);
+        for (size_t i = 0; i < out.px.size(); ++i) {
+            const uint8_t* pb = b + i * 4;
+            const uint8_t* pw = wh + i * 4;
+            const int diff = ((int)pw[0] - pb[0]) + ((int)pw[1] - pb[1]) + ((int)pw[2] - pb[2]);
+            const int a = 255 - std::clamp((diff + 1) / 3, 0, 255);
+            if (a <= 0) continue;
+            const uint32_t bl = (uint32_t)std::min<int>(pb[0], a), gr = (uint32_t)std::min<int>(pb[1], a),
+                           rd = (uint32_t)std::min<int>(pb[2], a);
+            out.px[i] = (uint32_t)a << 24 | rd << 16 | gr << 8 | bl;
+        }
+    }
+    for (HBITMAP x : bmp)
+        if (x) DeleteObject(x);
+    DeleteDC(mem);
+    return ok;
+}
+
+// Dessine `src` agrandi de `zoom` autour du point (cx, cy) du DC : interpolation bilinéaire en
+// prémultiplié (bords nets, transparence juste), puis AlphaBlend sans étirement.
+void BlendZoomed(HDC dc, const IconPixels& src, float cx, float cy, float zoom) {
+    const float hw = (float)src.w * zoom / 2.f, hh = (float)src.h * zoom / 2.f;
+    const int x0 = (int)std::floor(cx - hw), y0 = (int)std::floor(cy - hh);
+    const int w = (int)std::ceil(cx + hw) - x0, h = (int)std::ceil(cy + hh) - y0;
+    if (w <= 0 || h <= 0) return;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC mem = CreateCompatibleDC(dc);
+    void* bits = nullptr;
+    HBITMAP bmp = mem ? CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (bmp && bits) {
+        auto* out = (uint32_t*)bits;
+        auto at = [&](int x, int y) -> uint32_t {
+            return x < 0 || y < 0 || x >= src.w || y >= src.h ? 0u : src.px[(size_t)y * (size_t)src.w + (size_t)x];
+        };
+        for (int y = 0; y < h; ++y) {
+            const float sy = ((float)(y0 + y) + 0.5f - cy) / zoom + (float)src.h / 2.f - 0.5f;
+            const int iy = (int)std::floor(sy);
+            const float fy = sy - (float)iy;
+            for (int x = 0; x < w; ++x) {
+                const float sx = ((float)(x0 + x) + 0.5f - cx) / zoom + (float)src.w / 2.f - 0.5f;
+                const int ix = (int)std::floor(sx);
+                const float fx = sx - (float)ix;
+                const uint32_t p00 = at(ix, iy), p10 = at(ix + 1, iy), p01 = at(ix, iy + 1), p11 = at(ix + 1, iy + 1);
+                uint32_t v = 0;
+                for (int sh = 0; sh < 32; sh += 8) {
+                    const float top = (float)((p00 >> sh) & 255u) * (1.f - fx) + (float)((p10 >> sh) & 255u) * fx;
+                    const float bot = (float)((p01 >> sh) & 255u) * (1.f - fx) + (float)((p11 >> sh) & 255u) * fx;
+                    v |= (uint32_t)std::clamp((int)(top * (1.f - fy) + bot * fy + 0.5f), 0, 255) << sh;
+                }
+                out[(size_t)y * (size_t)w + (size_t)x] = v;
+            }
+        }
+        HGDIOBJ old = SelectObject(mem, bmp);
+        const BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        AlphaBlend(dc, x0, y0, w, h, mem, 0, 0, w, h, bf);
+        SelectObject(mem, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+}
+
+// Icône de la ligne `row` redessinée agrandie (progression p du zoom), à CDDS_ITEMPOSTPAINT.
+void DrawHoverIcon(HDC dc, const ListCtx& c, int row, float p) {
+    HIMAGELIST il = ListView_GetImageList(c.lv, c.mode >= VM_ICONS ? LVSIL_NORMAL : LVSIL_SMALL);
+    int iw = 0, ih = 0;
+    RECT ir{};
+    if (!il || !ImageList_GetIconSize(il, &iw, &ih) || iw <= 0 || ih <= 0 ||
+        !ListView_GetItemRect(c.lv, row, &ir, LVIR_ICON))
+        return;
+    // Image plus grande que sa case : emplacement incertain, pas de zoom (rien à effacer de travers).
+    if (iw > ir.right - ir.left + 1 || ih > ir.bottom - ir.top + 1) return;
+    LVITEMW it{};
+    it.mask = LVIF_IMAGE | LVIF_STATE;
+    it.iItem = row;
+    it.stateMask = LVIS_OVERLAYMASK;
+    if (!ListView_GetItem(c.lv, &it) || it.iImage < 0) return;
+    IconPixels img;
+    if (!RenderListImage(il, it.iImage, it.state & LVIS_OVERLAYMASK, iw, ih, img)) return;
+    // Pixels visibles (la case d'une liste « espacée » est plus haute que l'icône).
+    int bx0 = iw, by0 = ih, bx1 = -1, by1 = -1;
+    for (int y = 0; y < ih; ++y)
+        for (int x = 0; x < iw; ++x)
+            if (img.px[(size_t)y * (size_t)iw + (size_t)x] >> 24) {
+                bx0 = std::min(bx0, x), by0 = std::min(by0, y);
+                bx1 = std::max(bx1, x), by1 = std::max(by1, y);
+            }
+    if (bx1 < 0) return;
+    // L'image est centrée dans sa case, comme la liste la dessine.
+    const int ox = ir.left + (ir.right - ir.left - iw) / 2, oy = ir.top + (ir.bottom - ir.top - ih) / 2;
+    // Grandes icônes : agrandissement plafonné à ~6 px (ne pas mordre sur le nom ni les voisines).
+    const float zoomMax = std::min(ThemeMetrics::kHoverZoom,
+                                   (float)S(6) / (float)std::max(bx1 - bx0 + 1, by1 - by0 + 1));
+    // Efface l'icône de la liste : fond de la liste, puis celui de la ligne (survol, sélection).
+    const RECT clear{ox + bx0 - 1, oy + by0 - 1, ox + bx1 + 2, oy + by1 + 2};
+    Theme_Fill(dc, clear, Theme().view);
+    StripRowBack(dc, c, row, clear, g_row.sel, g_row.focused, g_row.hot);
+    BlendZoomed(dc, img, (float)ox + (float)iw / 2.f, (float)oy + (float)ih / 2.f, Theme_HoverScale(p, zoomMax));
+}
+
 // Vue Détails : la ListView trace un trait vertical au bord de chaque colonne, sur toute la hauteur,
 // après le dessin des lignes. On repeint une bande de 3 px à chaque bord, dans `area` : fond, puis
 // fond des lignes [first, last). Appelé pour toute la liste (CDDS_POSTPAINT) et pour chaque ligne
@@ -1775,12 +1923,18 @@ LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd) {
             g_row.cut = idx >= 0 && (size_t)idx < v.cut.size() && v.cut[idx];
             g_row.hidden = idx >= 0 && !v.data->isRoot() && (v.data->entries[idx].attr & FILE_ATTRIBUTE_HIDDEN);
             const bool details = c.mode == VM_DETAILS;
+            // Zoom de l'icône survolée (pas pour un élément estompé) : icône redessinée à ITEMPOSTPAINT.
+            g_row.zoom = 0.f;
+            if (RECT zr; ListView_GetItemRect(c.lv, row, &zr, LVIR_ICON)) {
+                InflateRect(&zr, S(8), S(8));
+                g_row.zoom = Theme_HoverAnim(c.lv, (UINT_PTR)row, hot && !g_row.cut && !g_row.hidden, zr);
+            }
             PaintRowBack(dc, c, row, g_row.sel, g_row.focused, hot);
             // Le ListView ne peint plus ni sélection, ni survol, ni rectangle de focus : le fond ci-dessus suffit.
             cd->nmcd.uItemState &= ~(CDIS_SELECTED | CDIS_HOT | CDIS_FOCUS);
             cd->clrTextBk = CLR_NONE;
             cd->clrText = CellColor(c, 0);
-            if (!details) return CDRF_NEWFONT;
+            if (!details) return CDRF_NEWFONT | (g_row.zoom > 0.f ? CDRF_NOTIFYPOSTPAINT : 0);
             return CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
         }
         case CDDS_ITEMPREPAINT | CDDS_SUBITEM:
@@ -1791,8 +1945,10 @@ LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd) {
             // trace un trait vertical (LVP_COLUMNDETAIL) au bord de chaque cellule.
             if (cd->iSubItem > 0 && DrawSubItemText(cd, c)) return CDRF_SKIPDEFAULT;
             return CDRF_NEWFONT;
-        case CDDS_ITEMPOSTPAINT: {  // Ce PC : jauge d'occupation dans la colonne « Utilisation »
+        case CDDS_ITEMPOSTPAINT: {  // zoom de l'icône ; Détails : traits, jauge de Ce PC (« Utilisation »)
             const int row = (int)cd->nmcd.dwItemSpec;
+            if (row == g_row.row && g_row.zoom > 0.f) DrawHoverIcon(dc, c, row, g_row.zoom);
+            if (c.mode != VM_DETAILS) break;
             if (RECT rr; ListView_GetItemRect(c.lv, row, &rr, LVIR_BOUNDS)) {
                 RECT client;
                 GetClientRect(c.lv, &client);
@@ -6370,7 +6526,10 @@ LRESULT OnCmdBarDraw(NMTBCUSTOMDRAW* cd) {
     const int cy = (face.top + face.bottom) / 2;
     if (!text && arrow) x -= S(5);
     RECT ir{x, cy - icon / 2, x + icon, cy - icon / 2 + icon};
-    Glyph_Draw(dc, CmdGlyph(id), ir, iconColor, id == CMD_GIT ? S(14) : icon);
+    RECT inv = cd->nmcd.rc;  // zone à redessiner pendant le zoom : rectangle client du bouton
+    SendMessageW(g_cmdBar, TB_GETRECT, (WPARAM)id, (LPARAM)&inv);
+    const float zoom = Theme_HoverScale(Theme_HoverAnim(g_cmdBar, (UINT_PTR)id, hot, inv));
+    Glyph_Draw(dc, CmdGlyph(id), ir, iconColor, id == CMD_GIT ? S(14) : icon, 0, zoom);
     if (text) {
         RECT tr{ir.right + S(6), face.top, face.right - (arrow ? S(20) : S(8)), face.bottom};
         const std::wstring s = id == CMD_GIT ? branch : std::wstring(label ? label : L"");
@@ -7484,7 +7643,9 @@ bool DrawNavButton(const DRAWITEMSTRUCT* d) {
     const int radius = S(ThemeMetrics::kRadiusRow);
     if (!disabled && (down || g_navHot == d->hwndItem)) Theme_FillRound(dc, box, radius, down ? t.borderStrong : t.hoverStrong);
     if ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) Theme_FrameRound(dc, box, radius, t.accent);
-    Glyph_Draw(dc, g, box, disabled ? t.textDisabled : (g_navHot == d->hwndItem ? t.textHi : t.textMid), S(16));
+    const bool hot = !disabled && g_navHot == d->hwndItem;
+    const float zoom = Theme_HoverScale(Theme_HoverAnim(d->hwndItem, 0, hot, box));  // box : client du bouton
+    Glyph_Draw(dc, g, box, disabled ? t.textDisabled : (hot ? t.textHi : t.textMid), S(16), 0, zoom);
     BitBlt(d->hDC, r.left, r.top, w, h, dc, 0, 0, SRCCOPY);
     SelectObject(dc, old);
     DeleteObject(bmp);

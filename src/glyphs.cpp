@@ -446,14 +446,17 @@ std::vector<BYTE> IconPng(int s) {
 
 }  // namespace
 
-void Glyph_Draw(HDC dc, Glyph g, const RECT& r, COLORREF color, int sizePx, float strokePx) {
+void Glyph_Draw(HDC dc, Glyph g, const RECT& r, COLORREF color, int sizePx, float strokePx, float zoom) {
     if (g <= Glyph::None || g >= Glyph::Count_) return;
     const int w = r.right - r.left, h = r.bottom - r.top;
     const int s = sizePx > 0 ? sizePx : std::min(w, h);
     if (s <= 0) return;
     Init();
     Graphics gr(dc);
-    DrawOn(gr, g, (float)(r.left + (w - s) / 2), (float)(r.top + (h - s) / 2), (float)s, ToColor(color), strokePx);
+    // Au repos, coin sur un pixel entier (net) ; zoomé, agrandi autour du même centre.
+    const float z = (float)s * std::max(zoom, 0.f), grow = (z - (float)s) / 2.f;
+    if (strokePx > 0) strokePx *= std::max(zoom, 0.f);
+    DrawOn(gr, g, (float)(r.left + (w - s) / 2) - grow, (float)(r.top + (h - s) / 2) - grow, z, ToColor(color), strokePx);
 }
 
 const wchar_t* Glyph_Name(Glyph g) {
