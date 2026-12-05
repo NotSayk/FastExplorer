@@ -21,6 +21,7 @@ using std::min;
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "uxtheme.lib")
 
 namespace {
 
@@ -341,6 +342,8 @@ void Theme_ApplyControl(HWND ctl, ThemeCtl kind) {
 // même sans thème, et impossibles à désactiver. La liste est peinte dans un tampon (WM_PRINTCLIENT),
 // puis chaque trait est recouvert par la colonne de pixels juste à sa gauche (fond, survol ou
 // sélection, quelle que soit la couleur), et le tout copié à l'écran : aucun scintillement.
+// Le fondu natif du survol (animation en tampon ARGB, où le dessin GDI perd son alpha) n'est
+// pas joué : WM_PRINTCLIENT peint l'état final, le survol change d'un coup, net.
 namespace {
 LRESULT CALLBACK CoverLinesProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(lv, CoverLinesProc, 1);
@@ -348,41 +351,44 @@ LRESULT CALLBACK CoverLinesProc(HWND lv, UINT msg, WPARAM wp, LPARAM lp, UINT_PT
         if (auto* h = (NMHDR*)lp; h->code == NM_CUSTOMDRAW && h->hwndFrom == ListView_GetHeader(lv))
             return Theme_HeaderCustomDraw((NMCUSTOMDRAW*)lp, ListView_GetBkColor(lv));
     if (msg == WM_ERASEBKGND) return 1;  // tout est peint dans WM_PAINT
-    if (msg != WM_PAINT || (GetWindowLongW(lv, GWL_STYLE) & LVS_TYPEMASK) != LVS_REPORT)
-        return DefSubclassProc(lv, msg, wp, lp);
+    if (msg != WM_PAINT) return DefSubclassProc(lv, msg, wp, lp);
+    BufferedPaintStopAllAnimations(lv);  // fondu du survol en cours : on peint l'état final
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(lv, &ps);
     RECT rc;
     GetClientRect(lv, &rc);
     const int w = rc.right, h = rc.bottom;
-    if (w > 0 && h > 0) {
+    if (w > 0 && h > 0 && !IsRectEmpty(&ps.rcPaint)) {
         HDC mem = CreateCompatibleDC(dc);
         HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
         HGDIOBJ old = SelectObject(mem, bmp);
-        Theme_Fill(mem, rc, (COLORREF)SendMessageW(lv, LVM_GETBKCOLOR, 0, 0));
+        // Seule la zone à repeindre (élargie de 4 px : la copie des traits lit la colonne voisine).
+        IntersectClipRect(mem, ps.rcPaint.left - 4, ps.rcPaint.top, ps.rcPaint.right + 4, ps.rcPaint.bottom);
+        const COLORREF bk = (COLORREF)SendMessageW(lv, LVM_GETBKCOLOR, 0, 0);
+        Theme_Fill(mem, rc, bk);
         DefSubclassProc(lv, WM_PRINTCLIENT, (WPARAM)mem, PRF_CLIENT);
+        // Fenêtres enfants (en-tête de colonnes, saisie du renommage) : la liste n'a pas
+        // WS_CLIPCHILDREN, la copie finale les écraserait.
+        for (HWND ch = GetWindow(lv, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(ch)) continue;
+            RECT cr;
+            GetWindowRect(ch, &cr);
+            MapWindowPoints(HWND_DESKTOP, lv, (POINT*)&cr, 2);
+            ExcludeClipRect(dc, cr.left, cr.top, cr.right, cr.bottom);
+        }
         HWND hdr = ListView_GetHeader(lv);
-        int top = 0, dx = 0;
-        if (hdr) {
+        if (hdr && SendMessageW(lv, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS) {
             RECT hr;
             GetWindowRect(hdr, &hr);
             MapWindowPoints(HWND_DESKTOP, lv, (POINT*)&hr, 2);
-            if (IsWindowVisible(hdr)) {
-                top = std::max(0L, hr.bottom);
-                // L'en-tête est une fenêtre enfant et la liste n'a pas WS_CLIPCHILDREN : sans cette
-                // exclusion, la copie finale écrase les titres de colonnes (bande pleine largeur,
-                // l'en-tête se décale à gauche au défilement horizontal).
-                ExcludeClipRect(dc, 0, hr.top, w, hr.bottom);
+            const int top = IsWindowVisible(hdr) ? std::max(0L, hr.bottom) : 0;
+            for (int i = 0, n = Header_GetItemCount(hdr); i < n; ++i) {
+                RECT ir;
+                if (!Header_GetItemRect(hdr, i, &ir)) continue;
+                const int x = ir.right + hr.left;
+                if (x < 3 || x > w || h <= top) continue;
+                StretchBlt(mem, x - 2, top, 3, h - top, mem, x - 3, top, 1, h - top, SRCCOPY);
             }
-            dx = hr.left;
-        }
-        const int n = hdr ? Header_GetItemCount(hdr) : 0;
-        for (int i = 0; i < n; ++i) {
-            RECT ir;
-            if (!Header_GetItemRect(hdr, i, &ir)) continue;
-            const int x = ir.right + dx;
-            if (x < 3 || x > w || h <= top) continue;
-            StretchBlt(mem, x - 2, top, 3, h - top, mem, x - 3, top, 1, h - top, SRCCOPY);
         }
         BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
                ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);

@@ -133,8 +133,8 @@ enum class ThemeCtl { Explorer, Edit, ComboBox, Button };
 void Theme_ApplyControl(HWND ctl, ThemeCtl kind = ThemeCtl::Explorer);
 
 // Couleurs de base d'une ListView / d'un TreeView (fond, texte) selon le thème.
-// coverLines : la liste (vue Détails) trace un trait vertical entre les colonnes ; il est recouvert
-// au dessin (sous-classement). false pour une liste qui s'en charge elle-même (liste principale).
+// coverLines : la liste est peinte en tampon (sous-classement) : pas de fondu natif du survol
+// (ligne noire), traits verticaux entre colonnes recouverts en vue Détails.
 // Les listes sous-classées ici dessinent aussi leur en-tête de colonnes (Theme_HeaderCustomDraw).
 void Theme_ApplyListView(HWND lv, COLORREF bk, bool coverLines = true);
 // En-tête de colonnes (SysHeader32) dessiné par nous, à appeler sur son NM_CUSTOMDRAW : fond `bk`,
