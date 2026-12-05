@@ -13,7 +13,7 @@ enum class Glyph {
     Documents, Music, Video, Bookmark, Drive, DriveUsb, Network, Trash, Linux, Phone, Cloud, Archive,
     // Commandes
     Cut, Copy, Paste, Rename, Delete, Sort, ViewGrid, ViewList, ViewDetails, Branch, PreviewPane,
-    DualPane, Terminal, Check, Radio, Filter, Pin, Settings, Hash, Queue, Warning, Info, Lightning, Power,
+    DualPane, Terminal, Check, Radio, Filter, Pin, Settings, Hash, Queue, Warning, Info, Lightning,
     Count_
 };
 

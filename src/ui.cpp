@@ -32,7 +32,6 @@
 #include "paths.h"
 #include "palette.h"
 #include "places.h"
-#include "power.h"
 #include "sessions.h"
 #include "shellns.h"
 #include "term.h"
@@ -118,7 +117,7 @@ constexpr size_t kSyncSortMax = 20000;  // au-delà, le re-tri part en arrière-
 // d'événements (copie de milliers de fichiers) et s'espace sur les gros dossiers.
 constexpr double kWatchMinDelayMs = 150, kWatchMaxDelayMs = 2000;
 
-enum { ID_BACK = 100, ID_FWD, ID_UP, ID_ADDR, ID_LIST, ID_STATUS, ID_NAV, ID_CRUMBS, ID_SEARCH, ID_REFRESH, ID_TABS, ID_PANE, ID_LIST2, ID_HDR0, ID_HDR1, ID_CMDBAR, ID_TERM, ID_POWER,
+enum { ID_BACK = 100, ID_FWD, ID_UP, ID_ADDR, ID_LIST, ID_STATUS, ID_NAV, ID_CRUMBS, ID_SEARCH, ID_REFRESH, ID_TABS, ID_PANE, ID_LIST2, ID_HDR0, ID_HDR1, ID_CMDBAR, ID_TERM,
        CMD_NEW = 300, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_RENAME, CMD_DELETE, CMD_SORT, CMD_VIEW, CMD_MORE, CMD_GIT };
 enum class Nav { Normal, Back, Forward, Refresh };
 enum class JobKind { Navigate, Sort };
@@ -7402,7 +7401,6 @@ struct Chrome {
 } g_chrome;
 
 HWND g_navHot = nullptr;  // bouton de navigation survolé
-HWND g_btnPower = nullptr;  // alimentation (barre de titre) : veille, redémarrer, éteindre
 
 constexpr int kCapHit[3] = {HTMINBUTTON, HTMAXBUTTON, HTCLOSE};
 
@@ -7438,12 +7436,9 @@ int LayoutChrome(const RECT& rc, Place&& place) {
     for (int k = 0; k < 3; ++k)
         c.caps[k] = HasCaption() ? RECT{capRight - (3 - k) * capW, 0, capRight - (2 - k) * capW, titleH} : RECT{};
     c.icon = {S(6), 0, S(38), titleH};
-    // Bouton d'alimentation : juste à gauche des boutons de la fenêtre (à droite en plein écran).
-    const int pw = S(30), pRight = HasCaption() ? c.caps[0].left - S(6) : w - S(8);
-    place(g_btnPower, pRight - pw, (titleH - pw) / 2, pw, pw);
-    // Onglets : entre l'icône et ce bouton, en gardant une zone libre pour saisir la fenêtre.
+    // Onglets : entre l'icône et les boutons, en gardant une zone libre pour saisir la fenêtre.
     const int tabX = c.icon.right;
-    const int tabRight = pRight - pw - (HasCaption() ? S(30) : S(6));
+    const int tabRight = HasCaption() ? c.caps[0].left - S(36) : w - S(8);
     place(g_tabBar, tabX, 0, std::max(0, tabRight - tabX), titleH);
 
     // Barre de navigation : ← → ↑ ↻, adresse, recherche.
@@ -7634,7 +7629,6 @@ bool DrawNavButton(const DRAWITEMSTRUCT* d) {
     else if (d->hwndItem == g_btnFwd) g = Glyph::Forward;
     else if (d->hwndItem == g_btnUp) g = Glyph::Up;
     else if (d->hwndItem == g_btnRefresh) g = Glyph::Refresh;
-    else if (d->hwndItem == g_btnPower) g = Glyph::Power;
     else return false;
     const ThemeColors& t = Theme();
     const RECT& r = d->rcItem;
@@ -7643,7 +7637,7 @@ bool DrawNavButton(const DRAWITEMSTRUCT* d) {
     HBITMAP bmp = CreateCompatibleBitmap(d->hDC, std::max(1, w), std::max(1, h));
     HGDIOBJ old = SelectObject(dc, bmp);
     const RECT box{0, 0, w, h};
-    Theme_Fill(dc, box, d->hwndItem == g_btnPower ? t.titlebar : t.window);  // alimentation : dans la barre de titre
+    Theme_Fill(dc, box, t.window);
     const bool disabled = (d->itemState & ODS_DISABLED) != 0;
     const bool down = (d->itemState & ODS_SELECTED) != 0;
     const int radius = S(ThemeMetrics::kRadiusRow);
@@ -7657,36 +7651,6 @@ bool DrawNavButton(const DRAWITEMSTRUCT* d) {
     DeleteObject(bmp);
     DeleteDC(dc);
     return true;
-}
-
-// ── Alimentation (bouton de la barre de titre) ──
-void RunPower(PowerAction a) {
-    if (a != PowerAction::Sleep) {  // arrêt, redémarrage : toujours confirmés
-        const bool restart = a == PowerAction::Restart;
-        DlgAsk ask;
-        ask.title = L"FastExplorer";
-        ask.instruction = restart ? L"Redémarrer l'ordinateur ?" : L"Éteindre l'ordinateur ?";
-        ask.text = L"Les applications ouvertes vont se fermer ; Windows proposera d'enregistrer les documents modifiés.";
-        if (!FileOps_Jobs().empty()) ask.text += L"\nDes copies sont en cours ou en attente : elles seront interrompues.";
-        ask.icon = DlgIcon::Warning;
-        ask.buttons = {{IDOK, restart ? L"Redémarrer" : L"Éteindre", DlgBtn::Danger}, {IDCANCEL, L"Annuler"}};
-        if (Dlg_Ask(g_hwnd, ask) != IDOK) return;
-    }
-    if (const DWORD err = Power_Do(a, g_hwnd)) {
-        const wchar_t* what = a == PowerAction::Sleep ? L"Mise en veille" : a == PowerAction::Restart ? L"Redémarrage" : L"Arrêt";
-        Flash(std::wstring(what) + L" impossible (erreur " + std::to_wstring(err) + L")");
-    }
-}
-
-void ShowPowerMenu() {
-    RECT r{};
-    GetWindowRect(g_btnPower, &r);
-    const std::vector<MenuExtra> items = {
-        {L"Mettre en veille", [] { RunPower(PowerAction::Sleep); }},
-        {L"Redémarrer…", [] { RunPower(PowerAction::Restart); }},
-        {L"Éteindre…", [] { RunPower(PowerAction::Shutdown); }},
-    };
-    ShowOwnMenu(items, {r.right, r.bottom}, TPM_RIGHTALIGN | TPM_TOPALIGN);
 }
 
 void Layout() {
@@ -7775,7 +7739,6 @@ void CreateChildren(HWND hwnd) {
     g_btnFwd = btn(L"Suivant", ID_FWD);
     g_btnUp = btn(L"Dossier parent", ID_UP);
     g_btnRefresh = btn(L"Actualiser", ID_REFRESH);
-    g_btnPower = btn(L"Alimentation", ID_POWER);
     CreateCommandBar(hwnd);
     FileOps_SetVerify(RegDword(L"Software\\FastExplorer", L"VerifyCopies", 0) != 0);
 
@@ -8186,7 +8149,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case ID_FWD: GoForward(); SetFocus(g_list); return 0;
                 case ID_UP: GoUp(); SetFocus(g_list); return 0;
                 case ID_REFRESH: g_forceSizes = true; Refresh(); SetFocus(g_list); return 0;
-                case ID_POWER: ShowPowerMenu(); return 0;
                 case CMD_CUT: case CMD_COPY: case CMD_PASTE: case CMD_RENAME: case CMD_DELETE:
                     OnCommandBar(LOWORD(wp));
                     if (LOWORD(wp) != CMD_RENAME) SetFocus(g_list);
